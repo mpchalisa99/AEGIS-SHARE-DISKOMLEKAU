@@ -1,0 +1,6 @@
+{
+  "name": "AEGIS-SHARE DISKOMLEKAU",
+  "description": "Aplikasi Transfer File Cepat Peer-to-Peer (P2P) WebRTC dengan QR Code, Berbagi APK, Interoperabilitas Lintas Aplikasi, dan dukungan penuh PWA.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#070B14"/>
+  <rect x="20" y="20" width="472" height="472" rx="80" stroke="#EAB308" stroke-opacity="0.28" stroke-width="4"/>
+  <!-- Outer Shield -->
+  <path d="M256 64L404 118V248C404 345 340 420 256 448C172 420 108 345 108 248V118L256 64Z" fill="#0F172A" stroke="#EAB308" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Inner Shield Frame -->
+  <path d="M256 96L374 139V246C374 326 322 389 256 414C190 389 138 326 138 246V139L256 96Z" fill="#09101E" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Tactical Lightning Bolt -->
+  <path d="M276 136L184 268H248L228 376L328 238H262L276 136Z" fill="#EAB308" stroke="#FEF08A" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Radar Accent Node -->
+  <circle cx="256" cy="414" r="8" fill="#10B981"/>
+</svg>
