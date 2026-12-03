@@ -15,8 +15,25 @@ export type TransferStatus =
   | 'cancelled'
   | 'error';
 
+export interface ConnectedPeerInfo {
+  peerId: string;
+  status: 'connecting' | 'connected';
+  connectedAt: number;
+}
+
+export interface BatchFileItem {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  file: File;
+  addedAt: number;
+}
+
 export interface FileTransferItem {
   id: string;
+  batchFileId?: string;
+  peerId?: string;
   name: string;
   size: number;
   mimeType: string;
@@ -34,6 +51,7 @@ export interface FileTransferItem {
 
 export interface SharedMessageItem {
   id: string;
+  peerId?: string;
   direction: TransferDirection;
   title?: string;
   text: string;

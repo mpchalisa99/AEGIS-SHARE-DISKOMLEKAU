@@ -1,30 +1,44 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
-import { Camera, CameraOff, PlugZap, AlertTriangle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  PlugZap,
+  Repeat,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import { ConnectedPeerInfo } from '../types/p2p';
 import { extractTargetPeerId } from '../utils/formatters';
 
 interface QRScannerPanelProps {
   onConnectTarget: (targetId: string) => void;
   isConnecting: boolean;
-  isConnected: boolean;
-  remotePeerId: string | null;
-  onDisconnect: () => void;
+  connectedPeers: ConnectedPeerInfo[];
+  onDisconnectPeer: (peerId?: string) => void;
 }
 
 export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
   onConnectTarget,
   isConnecting,
-  isConnected,
-  remotePeerId,
-  onDisconnect,
+  connectedPeers,
+  onDisconnectPeer,
 }) => {
   const rawId = useId().replace(/:/g, '');
   const readerElementId = `aegis-qr-reader-${rawId}`;
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const continuousModeRef = useRef<boolean>(true);
+  const lastScannedRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
 
   const [isScanning, setIsScanning] = useState(false);
+  const [continuousMode, setContinuousMode] = useState(true);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [scanFeedback, setScanFeedback] = useState<string | null>(null);
   const [manualId, setManualId] = useState('');
+
+  continuousModeRef.current = continuousMode;
 
   const stopScanner = async () => {
     const instance = scannerRef.current;
@@ -44,6 +58,7 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
 
   const startScanner = async () => {
     setCameraError(null);
+    setScanFeedback(null);
     try {
       await stopScanner();
       const html5QrCode = new Html5Qrcode(readerElementId);
@@ -59,10 +74,27 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
         },
         (decodedText) => {
           const parsed = extractTargetPeerId(decodedText);
-          if (parsed) {
-            setManualId(parsed);
+          if (!parsed) return;
+
+          const now = Date.now();
+          // Cooldown 2.5s for the exact same QR so continuous scanning won't spam
+          if (
+            lastScannedRef.current.id === parsed &&
+            now - lastScannedRef.current.at < 2500
+          ) {
+            return;
+          }
+          lastScannedRef.current = { id: parsed, at: now };
+
+          setManualId(parsed);
+          onConnectTarget(parsed);
+
+          if (continuousModeRef.current) {
+            setScanFeedback(
+              `Menghubungkan ${parsed} — arahkan ke HP berikutnya atau tutup kamera.`
+            );
+          } else {
             stopScanner();
-            onConnectTarget(parsed);
           }
         },
         () => {
@@ -93,28 +125,52 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
     e.preventDefault();
     if (!manualId.trim()) return;
     onConnectTarget(manualId.trim());
+    setManualId('');
   };
 
   return (
     <div className="flex flex-col gap-3">
+      {/* Multi-Scan Mode Toggle */}
+      <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-[#070B14] border border-slate-800">
+        <div className="flex items-center gap-2 min-w-0">
+          <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span className="text-[11px] font-medium text-slate-200 truncate">
+            Mode Scan Beruntun (Banyak HP)
+          </span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={continuousMode}
+          onClick={() => setContinuousMode((prev) => !prev)}
+          className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            continuousMode
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/45'
+              : 'bg-slate-800 text-slate-400 border border-slate-700'
+          }`}
+        >
+          {continuousMode ? 'Aktif' : 'Sekali Scan'}
+        </button>
+      </div>
+
       {/* Camera Scanner Viewport */}
       <div className="relative rounded-md overflow-hidden bg-[#070B14] border border-slate-800">
         <div
           id={readerElementId}
-          className={`w-full ${isScanning ? 'min-h-[210px]' : 'h-0 overflow-hidden'}`}
+          className={`w-full ${isScanning ? 'min-h-[200px]' : 'h-0 overflow-hidden'}`}
         />
 
         {!isScanning && (
-          <div className="p-4 flex flex-col items-center justify-center text-center gap-2.5 min-h-[150px]">
+          <div className="p-4 flex flex-col items-center justify-center text-center gap-2.5 min-h-[144px]">
             <div className="w-11 h-11 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
               <Camera className="w-5 h-5" />
             </div>
             <div>
               <p className="text-xs font-medium text-slate-200">
-                Pindai QR Code Perangkat Tujuan
+                Pindai QR Banyak HP Secara Bergantian
               </p>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Mendukung QR Pairing AEGIS-SHARE atau link auto-connect
+                Kamera tetap siaga memindai QR HP ke-1, ke-2, ke-3 tanpa memutus koneksi sebelumnya
               </p>
             </div>
             <button
@@ -129,14 +185,16 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
         )}
 
         {isScanning && (
-          <div className="p-2 bg-slate-900/95 border-t border-slate-800 flex items-center justify-between">
-            <span className="text-[11px] text-emerald-400 font-medium">
-              Arahkan kamera ke QR Code tujuan
+          <div className="p-2 bg-slate-900/95 border-t border-slate-800 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-emerald-400 font-medium truncate">
+              {continuousMode
+                ? 'Scan bergantian aktif · arahkan ke QR HP'
+                : 'Arahkan kamera ke QR Code tujuan'}
             </span>
             <button
               type="button"
               onClick={stopScanner}
-              className="min-h-[36px] px-3 py-1 rounded bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[36px] px-3 py-1 rounded bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25 text-xs font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               <CameraOff className="w-3.5 h-3.5" />
               <span>Tutup</span>
@@ -144,6 +202,21 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
           </div>
         )}
       </div>
+
+      {scanFeedback && (
+        <div className="flex items-start gap-2 p-2.5 rounded-md bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-300">
+          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+          <span className="flex-1">{scanFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setScanFeedback(null)}
+            className="text-emerald-400 hover:text-emerald-200 cursor-pointer"
+            aria-label="Tutup notifikasi scan"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {cameraError && (
         <div className="flex items-start gap-2 p-2.5 rounded-md bg-red-500/10 border border-red-500/30 text-xs text-red-300">
@@ -155,7 +228,7 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
       {/* Manual ID Input Fallback */}
       <form onSubmit={handleManualSubmit} className="flex flex-col gap-2">
         <label htmlFor="manual-peer-id" className="text-[11px] font-medium text-slate-400">
-          Atau Masukkan ID Tujuan Manual
+          Tambah Perangkat Tujuan Manual (ID / Link)
         </label>
         <div className="flex items-center gap-2">
           <input
@@ -166,31 +239,69 @@ export const QRScannerPanel: React.FC<QRScannerPanelProps> = ({
             placeholder="AEGIS-XXXX"
             className="flex-1 min-w-0 min-h-[42px] px-3 py-2 rounded-md bg-[#070B14] border border-slate-700 focus:border-amber-500 focus:outline-none font-mono text-sm text-slate-100 placeholder:text-slate-500 uppercase"
           />
-          {isConnected ? (
-            <button
-              type="button"
-              onClick={onDisconnect}
-              className="min-h-[42px] px-3.5 py-2 rounded-md bg-red-500/15 border border-red-500/50 hover:bg-red-500/25 text-red-300 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Putuskan
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={isConnecting || !manualId.trim()}
-              className="min-h-[42px] px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-            >
-              <PlugZap className="w-4 h-4" />
-              <span>{isConnecting ? 'Menghubungkan...' : 'Hubungkan'}</span>
-            </button>
-          )}
+          <button
+            type="submit"
+            disabled={!manualId.trim()}
+            className="min-h-[42px] px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+          >
+            <PlugZap className="w-4 h-4" />
+            <span>Tambah</span>
+          </button>
         </div>
-        {isConnected && remotePeerId && (
-          <p className="text-[11px] text-emerald-400 font-mono">
-            Terhubung dengan {remotePeerId}
-          </p>
-        )}
       </form>
+
+      {/* Connected Devices List */}
+      {connectedPeers.length > 0 && (
+        <div className="flex flex-col gap-1.5 pt-1 border-t border-slate-800/80">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-semibold text-emerald-400">
+              Perangkat Terhubung ({connectedPeers.length})
+            </span>
+            {connectedPeers.length > 1 && (
+              <button
+                type="button"
+                onClick={() => onDisconnectPeer()}
+                className="text-red-300 hover:text-red-200 underline cursor-pointer"
+              >
+                Putus Semua
+              </button>
+            )}
+          </div>
+          <div className="flex flex-col gap-1.5 max-h-32 overflow-y-auto tactical-scroll">
+            {connectedPeers.map((peer) => (
+              <div
+                key={peer.peerId}
+                className="flex items-center justify-between px-2.5 py-1.5 rounded bg-[#070B14] border border-slate-800 text-xs"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Smartphone
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      peer.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  />
+                  <span className="font-mono font-semibold text-slate-100 truncate">
+                    {peer.peerId}
+                  </span>
+                  <span
+                    className={`text-[10px] font-mono ${
+                      peer.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {peer.status === 'connected' ? 'Aktif' : 'Menghubungkan...'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onDisconnectPeer(peer.peerId)}
+                  className="px-2 py-0.5 rounded bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-300 text-[11px] cursor-pointer shrink-0"
+                >
+                  Putus
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

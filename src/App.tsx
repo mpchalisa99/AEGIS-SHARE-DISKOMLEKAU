@@ -76,6 +76,8 @@ export default function App() {
     localPeerId,
     peerState,
     remotePeerId,
+    connectedPeers,
+    batchFiles,
     errorMessage,
     transfers,
     messages,
@@ -83,6 +85,9 @@ export default function App() {
     disconnectPeer,
     regeneratePeerId,
     queueFiles,
+    removeBatchFile,
+    clearBatch,
+    resendBatchToAll,
     cancelTransfer,
     clearCompleted,
     sendTextMessage,
@@ -174,9 +179,15 @@ export default function App() {
     }
   }, [peerState, pendingSharedText, sendTextMessage]);
 
-  // Switch mobile tab to Transfer automatically when incoming/active transfer starts
+  const lastAutoSwitchedIncomingIdRef = React.useRef<string | null>(null);
+
+  // Switch mobile tab to Transfer automatically only when a new incoming transfer starts
   useEffect(() => {
-    if (transfers.some((t) => t.status === 'transferring')) {
+    const incomingActive = transfers.find(
+      (t) => t.direction === 'incoming' && t.status === 'transferring'
+    );
+    if (incomingActive && lastAutoSwitchedIncomingIdRef.current !== incomingActive.id) {
+      lastAutoSwitchedIncomingIdRef.current = incomingActive.id;
       setMobileTab('transfer');
     }
   }, [transfers]);
@@ -185,12 +196,20 @@ export default function App() {
     (t) => t.status === 'transferring' || t.status === 'queued'
   ).length;
 
+  const activeConnectedPeers = connectedPeers.filter((p) => p.status === 'connected');
+
   const statusConfig = useMemo(() => {
     switch (peerState) {
       case 'connected':
         return {
-          label: `Terhubung · ${remotePeerId}`,
-          shortLabel: remotePeerId || 'Terhubung',
+          label:
+            activeConnectedPeers.length > 1
+              ? `Terhubung · ${activeConnectedPeers.length} Perangkat`
+              : `Terhubung · ${remotePeerId}`,
+          shortLabel:
+            activeConnectedPeers.length > 1
+              ? `${activeConnectedPeers.length} HP Aktif`
+              : remotePeerId || 'Terhubung',
           tone: 'emerald' as const,
           badgeClass: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300',
         };
@@ -224,7 +243,7 @@ export default function App() {
           badgeClass: 'border-slate-700 bg-slate-800/80 text-slate-300',
         };
     }
-  }, [localPeerId, peerState, remotePeerId]);
+  }, [activeConnectedPeers.length, localPeerId, peerState, remotePeerId]);
 
   const handleCopyAutoLink = async () => {
     try {
@@ -380,14 +399,13 @@ export default function App() {
               <QRScannerPanel
                 onConnectTarget={connectToPeer}
                 isConnecting={peerState === 'connecting'}
-                isConnected={peerState === 'connected'}
-                remotePeerId={remotePeerId}
-                onDisconnect={disconnectPeer}
+                connectedPeers={connectedPeers}
+                onDisconnectPeer={disconnectPeer}
               />
             )}
           </HudFrame>
 
-          {/* Status Jaringan & Interoperabilitas */}
+          {/* Status Jaringan & Daftar Perangkat Terhubung */}
           <HudFrame
             className="p-4 flex flex-col gap-3 shrink-0"
             accent={
@@ -400,7 +418,7 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h2 className="font-display text-base font-bold tracking-wide text-slate-100 uppercase">
-                Status Jaringan & Interop
+                Status Jaringan & Multi-HP
               </h2>
               <span className="font-mono text-[11px] text-slate-400">WebRTC · STUN</span>
             </div>
@@ -413,34 +431,63 @@ export default function App() {
                 </span>
               </div>
               <div className="p-2.5 rounded bg-[#070B14] border border-slate-800/90">
-                <span className="block text-[11px] text-slate-400">Peer Terhubung</span>
+                <span className="block text-[11px] text-slate-400">Perangkat Aktif</span>
                 <span
                   className={`font-mono font-bold tabular-nums ${
-                    remotePeerId ? 'text-emerald-400' : 'text-slate-500'
+                    activeConnectedPeers.length > 0 ? 'text-emerald-400' : 'text-slate-500'
                   }`}
                 >
-                  {remotePeerId || 'Belum Terhubung'}
+                  {activeConnectedPeers.length > 0
+                    ? `${activeConnectedPeers.length} Terhubung`
+                    : 'Belum Ada'}
                 </span>
               </div>
             </div>
 
-            {peerState === 'connected' && (
+            {connectedPeers.length > 0 && (
+              <div className="flex flex-col gap-1.5 max-h-28 overflow-y-auto tactical-scroll">
+                {connectedPeers.map((peer) => (
+                  <div
+                    key={peer.peerId}
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded bg-[#070B14] border border-slate-800 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono font-semibold text-emerald-400 truncate">
+                        {peer.peerId}
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {peer.status === 'connected' ? 'Aktif' : 'Menghubungkan'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => disconnectPeer(peer.peerId)}
+                      className="px-2 py-0.5 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-300 text-[11px] font-medium cursor-pointer shrink-0"
+                    >
+                      Putus
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {connectedPeers.length > 1 && (
               <button
                 type="button"
-                onClick={disconnectPeer}
-                className="w-full min-h-[40px] px-3 py-2 rounded-md bg-red-500/15 border border-red-500/45 hover:bg-red-500/25 text-red-300 text-xs font-semibold transition-colors cursor-pointer"
+                onClick={() => disconnectPeer()}
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-md bg-red-500/15 border border-red-500/45 hover:bg-red-500/25 text-red-300 text-xs font-semibold transition-colors cursor-pointer"
               >
-                Putuskan Koneksi ({remotePeerId})
+                Putuskan Semua ({connectedPeers.length} Perangkat)
               </button>
             )}
 
             <div className="p-2.5 rounded bg-[#070B14]/80 border border-slate-800/80 text-[11px] text-slate-400 space-y-1.5">
               <div className="flex items-center justify-between text-slate-300 font-medium">
-                <span>Interoperabilitas Lintas Aplikasi</span>
+                <span>Kirim Banyak HP Bergantian</span>
                 <span className="text-emerald-400 font-mono">Aktif</span>
               </div>
               <p>
-                Mendukung tautan otomatis <code className="text-amber-300">?targetId=...&amp;autoConnect=true</code> serta Web Share Target untuk menerima &amp; meneruskan file langsung ke aplikasi lain.
+                Pilih file sekali lalu biarkan banyak HP memindai QR Anda bergantian, atau pindai QR banyak HP lewat Mode Scan Beruntun.
               </p>
             </div>
           </HudFrame>
@@ -471,11 +518,14 @@ export default function App() {
 
             <div className="flex-1 min-h-0">
               <TransferWorkspace
-                isConnected={peerState === 'connected'}
-                remotePeerId={remotePeerId}
+                connectedPeers={connectedPeers}
+                batchFiles={batchFiles}
                 transfers={transfers}
                 messages={messages}
                 onQueueFiles={queueFiles}
+                onRemoveBatchFile={removeBatchFile}
+                onClearBatch={clearBatch}
+                onResendBatchToAll={resendBatchToAll}
                 onCancelTransfer={cancelTransfer}
                 onClearCompleted={clearCompleted}
                 onSendMessage={sendTextMessage}
@@ -521,10 +571,10 @@ export default function App() {
           {peerState === 'connected' ? (
             <button
               type="button"
-              onClick={disconnectPeer}
+              onClick={() => disconnectPeer()}
               className="px-2 py-0.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-semibold shrink-0 cursor-pointer"
             >
-              Putus
+              {activeConnectedPeers.length > 1 ? 'Putus Semua' : 'Putus'}
             </button>
           ) : (
             <button
@@ -555,7 +605,11 @@ export default function App() {
                 <h2 className="font-display text-base font-bold uppercase tracking-wide text-slate-100">
                   QR Code Pairing Saya
                 </h2>
-                <span className="text-[11px] font-mono text-emerald-400">WebRTC P2P</span>
+                <span className="text-[11px] font-mono text-emerald-400">
+                  {activeConnectedPeers.length > 0
+                    ? `${activeConnectedPeers.length} HP Terhubung`
+                    : 'Siap Multi-HP'}
+                </span>
               </div>
               <QRCodeCard
                 peerId={localPeerId}
@@ -563,8 +617,32 @@ export default function App() {
                 disabled={peerState === 'connected' || peerState === 'connecting'}
               />
               <p className="mt-3 text-[11px] text-slate-400 text-center">
-                Minta perangkat lain memindai QR Code ini dari tab Pindai atau kamera bawaan HP.
+                Banyak HP dapat memindai QR Code ini secara bergantian untuk langsung menerima paket file Anda.
               </p>
+              {connectedPeers.length > 0 && (
+                <div className="mt-3 pt-2.5 border-t border-slate-800 flex flex-col gap-1.5">
+                  <span className="text-[11px] font-semibold text-emerald-400">
+                    Perangkat Terhubung ({connectedPeers.length})
+                  </span>
+                  {connectedPeers.map((peer) => (
+                    <div
+                      key={peer.peerId}
+                      className="flex items-center justify-between px-2.5 py-1.5 rounded bg-[#070B14] border border-slate-800 text-xs"
+                    >
+                      <span className="font-mono font-semibold text-slate-100">
+                        {peer.peerId}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => disconnectPeer(peer.peerId)}
+                        className="px-2 py-0.5 rounded bg-red-500/15 text-red-300 text-[11px] cursor-pointer"
+                      >
+                        Putus
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </HudFrame>
           )}
 
@@ -583,9 +661,8 @@ export default function App() {
                   connectToPeer(target);
                 }}
                 isConnecting={peerState === 'connecting'}
-                isConnected={peerState === 'connected'}
-                remotePeerId={remotePeerId}
-                onDisconnect={disconnectPeer}
+                connectedPeers={connectedPeers}
+                onDisconnectPeer={disconnectPeer}
               />
             </HudFrame>
           )}
@@ -593,11 +670,14 @@ export default function App() {
           {mobileTab === 'transfer' && (
             <HudFrame className="p-3.5 h-full flex flex-col min-h-[380px]" accent="gold">
               <TransferWorkspace
-                isConnected={peerState === 'connected'}
-                remotePeerId={remotePeerId}
+                connectedPeers={connectedPeers}
+                batchFiles={batchFiles}
                 transfers={transfers}
                 messages={messages}
                 onQueueFiles={queueFiles}
+                onRemoveBatchFile={removeBatchFile}
+                onClearBatch={clearBatch}
+                onResendBatchToAll={resendBatchToAll}
                 onCancelTransfer={cancelTransfer}
                 onClearCompleted={clearCompleted}
                 onSendMessage={sendTextMessage}
@@ -612,7 +692,7 @@ export default function App() {
                 accent={peerState === 'connected' ? 'emerald' : 'slate'}
               >
                 <h2 className="font-display text-base font-bold uppercase tracking-wide text-slate-100">
-                  Koneksi & Interoperabilitas
+                  Koneksi & Multi-HP
                 </h2>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div className="p-2.5 rounded bg-[#070B14] border border-slate-800">
@@ -620,9 +700,9 @@ export default function App() {
                     <span className="font-mono font-bold text-amber-400">{localPeerId}</span>
                   </div>
                   <div className="p-2.5 rounded bg-[#070B14] border border-slate-800">
-                    <span className="block text-[11px] text-slate-400">Status</span>
+                    <span className="block text-[11px] text-slate-400">Perangkat Aktif</span>
                     <span className="font-mono font-bold text-emerald-400">
-                      {statusConfig.shortLabel}
+                      {activeConnectedPeers.length} Terhubung
                     </span>
                   </div>
                 </div>

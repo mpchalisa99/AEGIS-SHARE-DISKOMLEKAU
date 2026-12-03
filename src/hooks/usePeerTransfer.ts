@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer, { DataConnection } from 'peerjs';
 import {
+  BatchFileItem,
+  ConnectedPeerInfo,
   FileTransferItem,
   PeerLifecycleState,
   SharedMessageItem,
@@ -62,48 +64,133 @@ interface IncomingTransferBuffer {
   currentSpeedBps: number;
 }
 
+interface PeerChannelRuntime {
+  peerId: string;
+  conn: DataConnection;
+  status: 'connecting' | 'connected';
+  connectedAt: number;
+  isSending: boolean;
+  incoming: IncomingTransferBuffer | null;
+  queuedBatchIds: Set<string>;
+  connectTimeout?: ReturnType<typeof setTimeout>;
+}
+
 export function usePeerTransfer(initialAutoTarget?: string | null) {
   const [localPeerId, setLocalPeerId] = useState<string>(() => generateAegisId());
   const [peerState, setPeerState] = useState<PeerLifecycleState>('initializing');
   const [remotePeerId, setRemotePeerId] = useState<string | null>(null);
+  const [connectedPeers, setConnectedPeers] = useState<ConnectedPeerInfo[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [batchFiles, setBatchFiles] = useState<BatchFileItem[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [messages, setMessages] = useState<SharedMessageItem[]>([]);
 
   const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
-  const isSendingRef = useRef<boolean>(false);
+  const channelsRef = useRef<Map<string, PeerChannelRuntime>>(new Map());
   const cancelledIdsRef = useRef<Set<string>>(new Set());
-  const incomingRef = useRef<IncomingTransferBuffer | null>(null);
+  const batchFilesRef = useRef<BatchFileItem[]>([]);
   const transfersRef = useRef<FileTransferItem[]>([]);
   const autoTargetHandledRef = useRef<boolean>(false);
-  const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  transfersRef.current = transfers;
-
-  const updateTransfer = useCallback(
-    (id: string, updater: (item: FileTransferItem) => FileTransferItem) => {
-      setTransfers((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
+  const setBatchFilesSync = useCallback(
+    (updater: (prev: BatchFileItem[]) => BatchFileItem[]) => {
+      const next = updater(batchFilesRef.current);
+      batchFilesRef.current = next;
+      setBatchFiles(next);
     },
     []
   );
 
-  const cleanupConnection = useCallback(() => {
-    if (connectTimeoutRef.current) {
-      clearTimeout(connectTimeoutRef.current);
-      connectTimeoutRef.current = null;
+  const setTransfersSync = useCallback(
+    (updater: (prev: FileTransferItem[]) => FileTransferItem[]) => {
+      const next = updater(transfersRef.current);
+      transfersRef.current = next;
+      setTransfers(next);
+    },
+    []
+  );
+
+  const updateTransfer = useCallback(
+    (id: string, updater: (item: FileTransferItem) => FileTransferItem) => {
+      setTransfersSync((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
+    },
+    [setTransfersSync]
+  );
+
+  const syncPeersSnapshot = useCallback(() => {
+    const list: ConnectedPeerInfo[] = Array.from(channelsRef.current.values())
+      .map((ch) => ({
+        peerId: ch.peerId,
+        status: ch.status,
+        connectedAt: ch.connectedAt,
+      }))
+      .sort((a, b) => a.connectedAt - b.connectedAt);
+
+    setConnectedPeers(list);
+
+    const openPeers = list.filter((p) => p.status === 'connected');
+    const connectingPeers = list.filter((p) => p.status === 'connecting');
+
+    if (openPeers.length > 0) {
+      setRemotePeerId(openPeers[openPeers.length - 1].peerId);
+      setPeerState('connected');
+    } else if (connectingPeers.length > 0) {
+      setRemotePeerId(connectingPeers[connectingPeers.length - 1].peerId);
+      setPeerState('connecting');
+    } else {
+      setRemotePeerId(null);
+      const p = peerRef.current;
+      if (p && !p.destroyed) {
+        setPeerState(p.disconnected ? 'disconnected' : 'ready');
+      } else {
+        setPeerState('disconnected');
+      }
     }
-    if (connRef.current) {
+  }, []);
+
+  const closePeerChannel = useCallback(
+    (peerId: string) => {
+      const runtime = channelsRef.current.get(peerId);
+      if (!runtime) return;
+
+      if (runtime.connectTimeout) {
+        clearTimeout(runtime.connectTimeout);
+      }
       try {
-        connRef.current.close();
+        runtime.conn.close();
       } catch {
         // Ignore close errors
       }
-      connRef.current = null;
+      channelsRef.current.delete(peerId);
+
+      // Mark any queued transfers for this disconnected peer as cancelled
+      setTransfersSync((prev) =>
+        prev.map((item) =>
+          item.peerId === peerId && item.direction === 'outgoing' && item.status === 'queued'
+            ? { ...item, status: 'cancelled' }
+            : item
+        )
+      );
+
+      syncPeersSnapshot();
+    },
+    [setTransfersSync, syncPeersSnapshot]
+  );
+
+  const cleanupAllConnections = useCallback(() => {
+    for (const [, runtime] of channelsRef.current) {
+      if (runtime.connectTimeout) {
+        clearTimeout(runtime.connectTimeout);
+      }
+      try {
+        runtime.conn.close();
+      } catch {
+        // Ignore close errors
+      }
     }
-    incomingRef.current = null;
-    isSendingRef.current = false;
-  }, []);
+    channelsRef.current.clear();
+    syncPeersSnapshot();
+  }, [syncPeersSnapshot]);
 
   const waitForBackpressure = useCallback((conn: DataConnection): Promise<void> => {
     const dc = conn.dataChannel;
@@ -134,116 +221,175 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
     });
   }, []);
 
-  const processSendQueue = useCallback(async () => {
-    const conn = connRef.current;
-    if (!conn || !conn.open || isSendingRef.current) return;
+  const processSendQueueForPeer = useCallback(
+    async (targetPeerId: string) => {
+      const runtime = channelsRef.current.get(targetPeerId);
+      if (!runtime || !runtime.conn.open || runtime.isSending) return;
 
-    const nextQueued = transfersRef.current.find(
-      (t) => t.direction === 'outgoing' && t.status === 'queued' && t.file
-    );
-    if (!nextQueued || !nextQueued.file) return;
+      const conn = runtime.conn;
 
-    isSendingRef.current = true;
-    const file = nextQueued.file;
-    const transferId = nextQueued.id;
-    const startedAt = Date.now();
-    let lastSampleAt = startedAt;
-    let lastSampleBytes = 0;
-    let lastUiUpdate = 0;
-    let currentSpeedBps = 0;
-
-    updateTransfer(transferId, (item) => ({
-      ...item,
-      status: 'transferring',
-      startedAt,
-      transferredBytes: 0,
-      progress: 0,
-      speedBps: 0,
-    }));
-
-    try {
-      const startPacket: ControlPacket = {
-        type: 'file-start',
-        transferId,
-        name: file.name,
-        size: file.size,
-        mimeType: file.type || 'application/octet-stream',
-      };
-      conn.send(startPacket);
-
-      let offset = 0;
-      while (offset < file.size) {
-        if (!conn.open || connRef.current !== conn) {
-          throw new Error('Koneksi terputus saat mengirim file');
-        }
-        if (cancelledIdsRef.current.has(transferId)) {
-          conn.send({ type: 'file-cancel', transferId } satisfies ControlPacket);
-          updateTransfer(transferId, (item) => ({
-            ...item,
-            status: 'cancelled',
-            speedBps: 0,
-          }));
-          isSendingRef.current = false;
-          setTimeout(() => processSendQueue(), 0);
-          return;
-        }
-
-        await waitForBackpressure(conn);
-
-        const end = Math.min(offset + CHUNK_SIZE, file.size);
-        const buffer = await file.slice(offset, end).arrayBuffer();
-        conn.send(buffer);
-        offset = end;
-
-        const now = Date.now();
-        const sampleElapsed = now - lastSampleAt;
-        if (sampleElapsed >= 350) {
-          currentSpeedBps = ((offset - lastSampleBytes) / sampleElapsed) * 1000;
-          lastSampleAt = now;
-          lastSampleBytes = offset;
-        }
-
-        if (now - lastUiUpdate >= 75 || offset >= file.size) {
-          lastUiUpdate = now;
-          const pct = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
-          const totalElapsed = Math.max(1, now - startedAt);
-          const avgSpeed = currentSpeedBps || (offset / totalElapsed) * 1000;
-          updateTransfer(transferId, (item) => ({
-            ...item,
-            transferredBytes: offset,
-            progress: pct,
-            speedBps: avgSpeed,
-          }));
+      // Pick oldest queued item for this peer (stored newest-first, so search from end)
+      let nextQueued: FileTransferItem | undefined;
+      for (let i = transfersRef.current.length - 1; i >= 0; i--) {
+        const candidate = transfersRef.current[i];
+        if (
+          candidate.direction === 'outgoing' &&
+          candidate.peerId === targetPeerId &&
+          candidate.status === 'queued' &&
+          candidate.file
+        ) {
+          nextQueued = candidate;
+          break;
         }
       }
 
-      conn.send({ type: 'file-end', transferId } satisfies ControlPacket);
-      const finishedAt = Date.now();
-      const durationSec = Math.max(0.05, (finishedAt - startedAt) / 1000);
-      updateTransfer(transferId, (item) => ({
-        ...item,
-        status: 'completed',
-        transferredBytes: file.size,
-        progress: 100,
-        speedBps: file.size / durationSec,
-        completedAt: finishedAt,
-      }));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal mengirim file';
-      updateTransfer(transferId, (item) => ({
-        ...item,
-        status: 'error',
-        speedBps: 0,
-        errorMessage: msg,
-      }));
-    } finally {
-      isSendingRef.current = false;
-      setTimeout(() => processSendQueue(), 10);
-    }
-  }, [updateTransfer, waitForBackpressure]);
+      if (!nextQueued || !nextQueued.file) return;
 
-  const handleIncomingData = useCallback(
-    (rawData: unknown) => {
+      runtime.isSending = true;
+      const file = nextQueued.file;
+      const transferId = nextQueued.id;
+      const startedAt = Date.now();
+      let lastSampleAt = startedAt;
+      let lastSampleBytes = 0;
+      let lastUiUpdate = 0;
+      let currentSpeedBps = 0;
+
+      updateTransfer(transferId, (item) => ({
+        ...item,
+        status: 'transferring',
+        startedAt,
+        transferredBytes: 0,
+        progress: 0,
+        speedBps: 0,
+      }));
+
+      try {
+        const startPacket: ControlPacket = {
+          type: 'file-start',
+          transferId,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+        };
+        conn.send(startPacket);
+
+        let offset = 0;
+        while (offset < file.size) {
+          const currentRuntime = channelsRef.current.get(targetPeerId);
+          if (!conn.open || !currentRuntime || currentRuntime.conn !== conn) {
+            throw new Error(`Koneksi ke ${targetPeerId} terputus saat mengirim file`);
+          }
+          if (cancelledIdsRef.current.has(transferId)) {
+            conn.send({ type: 'file-cancel', transferId } satisfies ControlPacket);
+            updateTransfer(transferId, (item) => ({
+              ...item,
+              status: 'cancelled',
+              speedBps: 0,
+            }));
+            runtime.isSending = false;
+            setTimeout(() => processSendQueueForPeer(targetPeerId), 0);
+            return;
+          }
+
+          await waitForBackpressure(conn);
+
+          const end = Math.min(offset + CHUNK_SIZE, file.size);
+          const buffer = await file.slice(offset, end).arrayBuffer();
+          conn.send(buffer);
+          offset = end;
+
+          const now = Date.now();
+          const sampleElapsed = now - lastSampleAt;
+          if (sampleElapsed >= 350) {
+            currentSpeedBps = ((offset - lastSampleBytes) / sampleElapsed) * 1000;
+            lastSampleAt = now;
+            lastSampleBytes = offset;
+          }
+
+          if (now - lastUiUpdate >= 75 || offset >= file.size) {
+            lastUiUpdate = now;
+            const pct =
+              file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+            const totalElapsed = Math.max(1, now - startedAt);
+            const avgSpeed = currentSpeedBps || (offset / totalElapsed) * 1000;
+            updateTransfer(transferId, (item) => ({
+              ...item,
+              transferredBytes: offset,
+              progress: pct,
+              speedBps: avgSpeed,
+            }));
+          }
+        }
+
+        conn.send({ type: 'file-end', transferId } satisfies ControlPacket);
+        const finishedAt = Date.now();
+        const durationSec = Math.max(0.05, (finishedAt - startedAt) / 1000);
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'completed',
+          transferredBytes: file.size,
+          progress: 100,
+          speedBps: file.size / durationSec,
+          completedAt: finishedAt,
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal mengirim file';
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'error',
+          speedBps: 0,
+          errorMessage: msg,
+        }));
+      } finally {
+        const currentRuntime = channelsRef.current.get(targetPeerId);
+        if (currentRuntime && currentRuntime.conn === conn) {
+          currentRuntime.isSending = false;
+          setTimeout(() => processSendQueueForPeer(targetPeerId), 10);
+        }
+      }
+    },
+    [updateTransfer, waitForBackpressure]
+  );
+
+  const enqueueBatchForPeer = useCallback(
+    (targetPeerId: string) => {
+      const runtime = channelsRef.current.get(targetPeerId);
+      if (!runtime || !runtime.conn.open) return;
+
+      const itemsToAdd: FileTransferItem[] = [];
+      for (const batchItem of batchFilesRef.current) {
+        if (!runtime.queuedBatchIds.has(batchItem.id)) {
+          runtime.queuedBatchIds.add(batchItem.id);
+          itemsToAdd.push({
+            id: `${batchItem.id}-${targetPeerId}-${Math.random().toString(36).slice(2, 6)}`,
+            batchFileId: batchItem.id,
+            peerId: targetPeerId,
+            name: batchItem.name,
+            size: batchItem.size,
+            mimeType: batchItem.mimeType,
+            direction: 'outgoing',
+            status: 'queued',
+            transferredBytes: 0,
+            progress: 0,
+            speedBps: 0,
+            file: batchItem.file,
+          });
+        }
+      }
+
+      if (itemsToAdd.length > 0) {
+        setTransfersSync((prev) => [...itemsToAdd.reverse(), ...prev]);
+        processSendQueueForPeer(targetPeerId);
+      }
+    },
+    [processSendQueueForPeer, setTransfersSync]
+  );
+
+  const handleIncomingDataForPeer = useCallback(
+    (senderPeerId: string, rawData: unknown) => {
+      const runtime = channelsRef.current.get(senderPeerId);
+      if (!runtime) return;
+
       // Binary chunk handling
       if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
         let buffer: ArrayBuffer;
@@ -255,7 +401,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           buffer = copy.buffer;
         }
 
-        const active = incomingRef.current;
+        const active = runtime.incoming;
         if (!active) return;
 
         active.chunks.push(buffer);
@@ -295,8 +441,10 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         if (packet.type === 'file-start') {
           const safeName = sanitizeFileName(packet.name);
           const now = Date.now();
-          incomingRef.current = {
-            transferId: packet.transferId,
+          const localItemId = `${packet.transferId}-${senderPeerId}`;
+
+          runtime.incoming = {
+            transferId: localItemId,
             name: safeName,
             size: packet.size,
             mimeType: packet.mimeType || 'application/octet-stream',
@@ -310,7 +458,8 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           };
 
           const newItem: FileTransferItem = {
-            id: packet.transferId,
+            id: localItemId,
+            peerId: senderPeerId,
             name: safeName,
             size: packet.size,
             mimeType: packet.mimeType || 'application/octet-stream',
@@ -321,13 +470,14 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
             speedBps: 0,
             startedAt: now,
           };
-          setTransfers((prev) => [newItem, ...prev]);
+          setTransfersSync((prev) => [newItem, ...prev]);
           return;
         }
 
         if (packet.type === 'file-end') {
-          const active = incomingRef.current;
-          if (!active || active.transferId !== packet.transferId) return;
+          const active = runtime.incoming;
+          const expectedLocalId = `${packet.transferId}-${senderPeerId}`;
+          if (!active || active.transferId !== expectedLocalId) return;
 
           const blob = new Blob(active.chunks, {
             type: active.mimeType || 'application/octet-stream',
@@ -351,19 +501,20 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
             file: assembledFile,
           }));
 
-          incomingRef.current = null;
+          runtime.incoming = null;
           return;
         }
 
         if (packet.type === 'file-cancel') {
-          const active = incomingRef.current;
-          if (active && active.transferId === packet.transferId) {
-            updateTransfer(packet.transferId, (item) => ({
+          const active = runtime.incoming;
+          const expectedLocalId = `${packet.transferId}-${senderPeerId}`;
+          if (active && active.transferId === expectedLocalId) {
+            updateTransfer(active.transferId, (item) => ({
               ...item,
               status: 'cancelled',
               speedBps: 0,
             }));
-            incomingRef.current = null;
+            runtime.incoming = null;
           }
           return;
         }
@@ -372,6 +523,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           setMessages((prev) => [
             {
               id: packet.id,
+              peerId: senderPeerId,
               direction: 'incoming',
               title: packet.title,
               text: packet.text,
@@ -383,29 +535,53 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         }
       }
     },
-    [updateTransfer]
+    [setTransfersSync, updateTransfer]
   );
 
   const attachConnectionEvents = useCallback(
-    (conn: DataConnection) => {
-      if (connRef.current && connRef.current !== conn) {
+    (conn: DataConnection, timeoutHandle?: ReturnType<typeof setTimeout>) => {
+      const targetPeerId = conn.peer;
+
+      // Close previous connection ONLY if it belongs to the exact same peerId
+      const existing = channelsRef.current.get(targetPeerId);
+      if (existing && existing.conn !== conn) {
+        if (existing.connectTimeout) clearTimeout(existing.connectTimeout);
         try {
-          connRef.current.close();
+          existing.conn.close();
         } catch {
           // ignore
         }
       }
-      connRef.current = conn;
+
+      const runtime: PeerChannelRuntime = {
+        peerId: targetPeerId,
+        conn,
+        status: conn.open ? 'connected' : 'connecting',
+        connectedAt: Date.now(),
+        isSending: false,
+        incoming: null,
+        queuedBatchIds: new Set(),
+        connectTimeout: timeoutHandle,
+      };
+
+      channelsRef.current.set(targetPeerId, runtime);
+      syncPeersSnapshot();
 
       const onOpen = () => {
-        if (connectTimeoutRef.current) {
-          clearTimeout(connectTimeoutRef.current);
-          connectTimeoutRef.current = null;
+        const current = channelsRef.current.get(targetPeerId);
+        if (!current || current.conn !== conn) return;
+
+        if (current.connectTimeout) {
+          clearTimeout(current.connectTimeout);
+          current.connectTimeout = undefined;
         }
-        setRemotePeerId(conn.peer);
-        setPeerState('connected');
+        current.status = 'connected';
+        current.connectedAt = Date.now();
         setErrorMessage(null);
-        setTimeout(() => processSendQueue(), 50);
+        syncPeersSnapshot();
+
+        // Automatically push all queued batch files to this newly connected phone
+        setTimeout(() => enqueueBatchForPeer(targetPeerId), 60);
       };
 
       if (conn.open) {
@@ -414,28 +590,39 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         conn.on('open', onOpen);
       }
 
-      conn.on('data', handleIncomingData);
+      conn.on('data', (data) => handleIncomingDataForPeer(targetPeerId, data));
 
       conn.on('close', () => {
-        if (connRef.current === conn) {
-          connRef.current = null;
-          incomingRef.current = null;
-          isSendingRef.current = false;
-          setRemotePeerId(null);
-          setPeerState(peerRef.current && !peerRef.current.destroyed ? 'ready' : 'disconnected');
+        const current = channelsRef.current.get(targetPeerId);
+        if (current && current.conn === conn) {
+          if (current.connectTimeout) clearTimeout(current.connectTimeout);
+          channelsRef.current.delete(targetPeerId);
+          setTransfersSync((prev) =>
+            prev.map((item) =>
+              item.peerId === targetPeerId &&
+              item.direction === 'outgoing' &&
+              item.status === 'queued'
+                ? { ...item, status: 'cancelled' }
+                : item
+            )
+          );
+          syncPeersSnapshot();
         }
       });
 
       conn.on('error', (err) => {
-        setErrorMessage(err?.message || 'Koneksi DataChannel mengalami gangguan');
-        if (connRef.current === conn) {
-          connRef.current = null;
-          setRemotePeerId(null);
-          setPeerState(peerRef.current && !peerRef.current.destroyed ? 'ready' : 'error');
+        setErrorMessage(
+          `Gangguan koneksi (${targetPeerId}): ${err?.message || 'DataChannel terputus'}`
+        );
+        const current = channelsRef.current.get(targetPeerId);
+        if (current && current.conn === conn) {
+          if (current.connectTimeout) clearTimeout(current.connectTimeout);
+          channelsRef.current.delete(targetPeerId);
+          syncPeersSnapshot();
         }
       });
     },
-    [handleIncomingData, processSendQueue]
+    [enqueueBatchForPeer, handleIncomingDataForPeer, setTransfersSync, syncPeersSnapshot]
   );
 
   const connectToPeer = useCallback(
@@ -455,10 +642,17 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         return;
       }
 
-      cleanupConnection();
+      // If already connected to this exact peer, keep it alive and sync any new batch files
+      const existing = channelsRef.current.get(targetId);
+      if (existing && (existing.conn.open || existing.status === 'connecting')) {
+        setErrorMessage(null);
+        if (existing.conn.open) {
+          enqueueBatchForPeer(targetId);
+        }
+        return;
+      }
+
       setErrorMessage(null);
-      setPeerState('connecting');
-      setRemotePeerId(targetId);
 
       const startDataConnection = () => {
         if (peer.destroyed) return;
@@ -467,18 +661,17 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           serialization: 'binary',
         });
 
-        connectTimeoutRef.current = setTimeout(() => {
-          if (connRef.current === conn && !conn.open) {
-            cleanupConnection();
-            setRemotePeerId(null);
-            setPeerState(peer.disconnected ? 'disconnected' : 'ready');
+        const timeoutHandle = setTimeout(() => {
+          const current = channelsRef.current.get(targetId);
+          if (current && current.conn === conn && !conn.open) {
+            closePeerChannel(targetId);
             setErrorMessage(
               `Waktu koneksi ke ${targetId} habis. Pastikan perangkat tujuan aktif & online.`
             );
           }
         }, 15000);
 
-        attachConnectionEvents(conn);
+        attachConnectionEvents(conn, timeoutHandle);
       };
 
       if (peer.disconnected) {
@@ -486,8 +679,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         const waitTimer = setTimeout(() => {
           if (settled) return;
           settled = true;
-          setRemotePeerId(null);
-          setPeerState('disconnected');
+          syncPeersSnapshot();
           setErrorMessage('Server signaling belum terhubung. Periksa koneksi jaringan.');
         }, 6000);
 
@@ -502,8 +694,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           peer.reconnect();
         } catch {
           clearTimeout(waitTimer);
-          setRemotePeerId(null);
-          setPeerState('disconnected');
+          syncPeersSnapshot();
           setErrorMessage('Gagal menyambungkan kembali ke server signaling.');
         }
         return;
@@ -511,7 +702,13 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
       startDataConnection();
     },
-    [attachConnectionEvents, cleanupConnection, localPeerId]
+    [
+      attachConnectionEvents,
+      closePeerChannel,
+      enqueueBatchForPeer,
+      localPeerId,
+      syncPeersSnapshot,
+    ]
   );
 
   // Initialize PeerJS lifecycle with StrictMode-safe mount delay & backoff reconnect
@@ -558,7 +755,6 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
     window.addEventListener('online', handleWindowOnline);
 
-    // Defer Peer creation slightly so React StrictMode cleanup cancels duplicate handshake
     const initTimer = setTimeout(() => {
       if (!active) return;
 
@@ -571,7 +767,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       peer.on('open', () => {
         if (!active) return;
         reconnectAttempts = 0;
-        setPeerState((prev) => (prev === 'connected' ? 'connected' : 'ready'));
+        syncPeersSnapshot();
         setErrorMessage(null);
 
         if (initialAutoTarget && !autoTargetHandledRef.current) {
@@ -590,7 +786,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
       peer.on('disconnected', () => {
         if (!active) return;
-        if (!connRef.current?.open) {
+        if (channelsRef.current.size === 0) {
           setPeerState('disconnected');
         }
         scheduleReconnect();
@@ -608,13 +804,14 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         }
 
         if (errType === 'peer-unavailable') {
-          if (connectTimeoutRef.current) {
-            clearTimeout(connectTimeoutRef.current);
-            connectTimeoutRef.current = null;
+          // Clean up any pending connecting channel that failed peer-unavailable
+          for (const [pid, rt] of channelsRef.current) {
+            if (rt.status === 'connecting') {
+              if (rt.connectTimeout) clearTimeout(rt.connectTimeout);
+              channelsRef.current.delete(pid);
+            }
           }
-          connRef.current = null;
-          setRemotePeerId(null);
-          setPeerState('ready');
+          syncPeersSnapshot();
           setErrorMessage('Perangkat tujuan tidak ditemukan atau sedang offline.');
           return;
         }
@@ -628,7 +825,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           msg.toLowerCase().includes('lost connection to server');
 
         if (isTransientSignalingError) {
-          if (!connRef.current?.open) {
+          if (channelsRef.current.size === 0) {
             setPeerState('disconnected');
           }
           scheduleReconnect();
@@ -641,7 +838,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
         }
 
         setErrorMessage(msg || 'Gagal terhubung ke server signaling WebRTC');
-        if (!connRef.current?.open) {
+        if (channelsRef.current.size === 0) {
           setPeerState('error');
         }
       });
@@ -652,7 +849,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       clearTimeout(initTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       window.removeEventListener('online', handleWindowOnline);
-      cleanupConnection();
+      cleanupAllConnections();
       if (peer && !peer.destroyed) {
         peer.destroy();
       }
@@ -662,37 +859,91 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
   }, [localPeerId]);
 
   const regeneratePeerId = useCallback(() => {
-    cleanupConnection();
-    setRemotePeerId(null);
+    cleanupAllConnections();
     setLocalPeerId(generateAegisId());
-  }, [cleanupConnection]);
+  }, [cleanupAllConnections]);
 
-  const disconnectPeer = useCallback(() => {
-    cleanupConnection();
-    setRemotePeerId(null);
-    setPeerState(peerRef.current && !peerRef.current.destroyed ? 'ready' : 'disconnected');
-  }, [cleanupConnection]);
+  const disconnectPeer = useCallback(
+    (targetPeerId?: string) => {
+      if (targetPeerId) {
+        closePeerChannel(targetPeerId);
+      } else {
+        cleanupAllConnections();
+      }
+    },
+    [cleanupAllConnections, closePeerChannel]
+  );
 
+  // Add files to the persistent broadcast batch AND queue them for all currently connected peers
   const queueFiles = useCallback(
     (files: File[]) => {
       if (!files.length) return;
-      const newItems: FileTransferItem[] = files.map((file) => ({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      const now = Date.now();
+      const newBatchItems: BatchFileItem[] = files.map((file, idx) => ({
+        id: `batch-${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
         size: file.size,
         mimeType: file.type || 'application/octet-stream',
-        direction: 'outgoing',
-        status: 'queued',
-        transferredBytes: 0,
-        progress: 0,
-        speedBps: 0,
         file,
+        addedAt: now,
       }));
-      setTransfers((prev) => [...newItems.reverse(), ...prev]);
-      setTimeout(() => processSendQueue(), 30);
+
+      setBatchFilesSync((prev) => [...prev, ...newBatchItems]);
+
+      // Enqueue to all connected peers immediately
+      for (const [peerId, runtime] of channelsRef.current) {
+        if (runtime.conn.open) {
+          enqueueBatchForPeer(peerId);
+        }
+      }
     },
-    [processSendQueue]
+    [enqueueBatchForPeer, setBatchFilesSync]
   );
+
+  const removeBatchFile = useCallback(
+    (batchFileId: string) => {
+      setBatchFilesSync((prev) => prev.filter((item) => item.id !== batchFileId));
+      // Cancel any queued (not yet started) transfers for this batch item
+      setTransfersSync((prev) =>
+        prev.map((t) => {
+          if (t.batchFileId === batchFileId && (t.status === 'queued' || t.status === 'transferring')) {
+            cancelledIdsRef.current.add(t.id);
+            return t.status === 'queued' ? { ...t, status: 'cancelled' } : t;
+          }
+          return t;
+        })
+      );
+    },
+    [setBatchFilesSync, setTransfersSync]
+  );
+
+  const clearBatch = useCallback(() => {
+    const activeIds = new Set(batchFilesRef.current.map((b) => b.id));
+    setBatchFilesSync(() => []);
+    setTransfersSync((prev) =>
+      prev.map((t) => {
+        if (
+          t.batchFileId &&
+          activeIds.has(t.batchFileId) &&
+          (t.status === 'queued' || t.status === 'transferring')
+        ) {
+          cancelledIdsRef.current.add(t.id);
+          return t.status === 'queued' ? { ...t, status: 'cancelled' } : t;
+        }
+        return t;
+      })
+    );
+  }, [setBatchFilesSync, setTransfersSync]);
+
+  const resendBatchToAll = useCallback(() => {
+    if (batchFilesRef.current.length === 0) return;
+    for (const [peerId, runtime] of channelsRef.current) {
+      if (runtime.conn.open) {
+        runtime.queuedBatchIds.clear();
+        enqueueBatchForPeer(peerId);
+      }
+    }
+  }, [enqueueBatchForPeer]);
 
   const cancelTransfer = useCallback(
     (id: string) => {
@@ -705,7 +956,7 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
   );
 
   const clearCompleted = useCallback(() => {
-    setTransfers((prev) => {
+    setTransfersSync((prev) => {
       prev.forEach((item) => {
         if (
           item.blobUrl &&
@@ -716,42 +967,49 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       });
       return prev.filter((item) => item.status === 'queued' || item.status === 'transferring');
     });
-  }, []);
+  }, [setTransfersSync]);
 
   const sendTextMessage = useCallback(
     (payload: { title?: string; text: string; url?: string }) => {
-      const conn = connRef.current;
-      const item: SharedMessageItem = {
-        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        direction: 'outgoing',
-        title: payload.title,
-        text: payload.text,
-        url: payload.url,
-        timestamp: Date.now(),
-      };
-      if (conn && conn.open) {
-        conn.send({
+      const openChannels = Array.from(channelsRef.current.values()).filter(
+        (rt) => rt.conn.open
+      );
+      if (openChannels.length === 0) return false;
+
+      const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const timestamp = Date.now();
+
+      for (const rt of openChannels) {
+        rt.conn.send({
           type: 'text-message',
-          id: item.id,
-          title: item.title,
-          text: item.text,
-          url: item.url,
-          timestamp: item.timestamp,
+          id: msgId,
+          title: payload.title,
+          text: payload.text,
+          url: payload.url,
+          timestamp,
         } satisfies ControlPacket);
-        setMessages((prev) => [item, ...prev]);
-        return true;
       }
-      return false;
+
+      setMessages((prev) => [
+        {
+          id: msgId,
+          peerId:
+            openChannels.length === 1
+              ? openChannels[0].peerId
+              : `${openChannels.length} Perangkat`,
+          direction: 'outgoing',
+          title: payload.title,
+          text: payload.text,
+          url: payload.url,
+          timestamp,
+        },
+        ...prev,
+      ]);
+
+      return true;
     },
     []
   );
-
-  // Trigger send queue whenever connection becomes active
-  useEffect(() => {
-    if (peerState === 'connected') {
-      processSendQueue();
-    }
-  }, [peerState, processSendQueue]);
 
   // Revoke object URLs on unmount
   useEffect(() => {
@@ -766,6 +1024,8 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
     localPeerId,
     peerState,
     remotePeerId,
+    connectedPeers,
+    batchFiles,
     errorMessage,
     transfers,
     messages,
@@ -773,6 +1033,9 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
     disconnectPeer,
     regeneratePeerId,
     queueFiles,
+    removeBatchFile,
+    clearBatch,
+    resendBatchToAll,
     cancelTransfer,
     clearCompleted,
     sendTextMessage,
