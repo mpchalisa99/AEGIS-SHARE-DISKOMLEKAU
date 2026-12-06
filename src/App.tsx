@@ -24,12 +24,13 @@ import { QRScannerPanel } from './components/QRScannerPanel';
 import { TransferWorkspace } from './components/TransferWorkspace';
 import { ShareApkModal } from './components/ShareApkModal';
 import { PWAInstallButton } from './components/PWAInstallModal';
+import { HotspotPairingPanel } from './components/HotspotPairingPanel';
 import { usePeerTransfer } from './hooks/usePeerTransfer';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { buildPairingUrl } from './utils/formatters';
 
-type MobileTab = 'qr' | 'scan' | 'transfer' | 'network';
-type DesktopLeftTab = 'my-qr' | 'scanner';
+type MobileTab = 'qr' | 'scan' | 'transfer' | 'hotspot' | 'network';
+type DesktopLeftTab = 'my-qr' | 'scanner' | 'hotspot';
 
 interface ShareTargetMeta {
   title?: string;
@@ -384,24 +385,47 @@ export default function App() {
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Pindai / Input ID
+                  Pindai
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDesktopLeftTab('hotspot')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    desktopLeftTab === 'hotspot'
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Hotspot TX
                 </button>
               </div>
             </div>
 
-            {desktopLeftTab === 'my-qr' ? (
+            {desktopLeftTab === 'my-qr' && (
               <QRCodeCard
                 peerId={localPeerId}
                 onRegenerateId={regeneratePeerId}
                 disabled={peerState === 'connected' || peerState === 'connecting'}
               />
-            ) : (
+            )}
+            {desktopLeftTab === 'scanner' && (
               <QRScannerPanel
                 onConnectTarget={connectToPeer}
                 isConnecting={peerState === 'connecting'}
                 connectedPeers={connectedPeers}
                 onDisconnectPeer={disconnectPeer}
               />
+            )}
+            {desktopLeftTab === 'hotspot' && (
+              <div className="w-full">
+                <HotspotPairingPanel
+                  localPeerId={localPeerId}
+                  batchFiles={batchFiles}
+                  connectedPeers={connectedPeers}
+                  onConnectTarget={connectToPeer}
+                  onDisconnectPeer={disconnectPeer}
+                />
+              </div>
             )}
           </HudFrame>
 
@@ -685,6 +709,18 @@ export default function App() {
             </HudFrame>
           )}
 
+          {mobileTab === 'hotspot' && (
+            <div className="h-full flex flex-col min-h-0">
+              <HotspotPairingPanel
+                localPeerId={localPeerId}
+                batchFiles={batchFiles}
+                connectedPeers={connectedPeers}
+                onConnectTarget={connectToPeer}
+                onDisconnectPeer={disconnectPeer}
+              />
+            </div>
+          )}
+
           {mobileTab === 'network' && (
             <div className="flex flex-col gap-3">
               <HudFrame
@@ -692,7 +728,7 @@ export default function App() {
                 accent={peerState === 'connected' ? 'emerald' : 'slate'}
               >
                 <h2 className="font-display text-base font-bold uppercase tracking-wide text-slate-100">
-                  Koneksi & Multi-HP
+                  Koneksi &amp; Multi-HP
                 </h2>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div className="p-2.5 rounded bg-[#070B14] border border-slate-800">
@@ -744,12 +780,12 @@ export default function App() {
         {/* Bottom Ergonomic Thumb-Zone Tab Bar */}
         <nav
           aria-label="Navigasi Utama Mobile"
-          className="h-14 shrink-0 bg-[#0B1221]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-4 z-30"
+          className="h-14 shrink-0 bg-[#0B1221]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-5 z-30"
         >
           <button
             type="button"
             onClick={() => setMobileTab('qr')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
               mobileTab === 'qr' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
             }`}
           >
@@ -760,7 +796,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMobileTab('scan')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
               mobileTab === 'scan' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
             }`}
           >
@@ -771,7 +807,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMobileTab('transfer')}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
               mobileTab === 'transfer' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
             }`}
           >
@@ -783,12 +819,23 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setMobileTab('network')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-              mobileTab === 'network' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
+            onClick={() => setMobileTab('hotspot')}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+              mobileTab === 'hotspot' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
             }`}
           >
             <Radio className="w-4 h-4" />
+            <span>Hotspot TX</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileTab('network')}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+              mobileTab === 'network' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
+            }`}
+          >
+            <Wifi className="w-4 h-4" />
             <span>Jaringan</span>
           </button>
         </nav>
