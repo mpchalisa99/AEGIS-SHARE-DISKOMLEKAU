@@ -1,4 +1,4 @@
-const CACHE_NAME = 'aegis-share-static-v3';
+const CACHE_NAME = 'aegis-share-static-v2';
 const FONT_CACHE_NAME = 'aegis-share-fonts-v1';
 const SHARE_CACHE_NAME = 'aegis-share-target-v1';
 
@@ -16,35 +16,16 @@ const STATIC_ASSETS = [
   '/assets/aistudio/1796147182749_388d591b.png',
 ];
 
-async function precacheShellAndBundleAssets(cache) {
-  await Promise.all(
-    STATIC_ASSETS.map((asset) => cache.add(asset).catch(() => Promise.resolve()))
-  );
-
-  // Also parse /index.html so hashed Vite JS & CSS bundles are cached upfront for offline boots
-  try {
-    const htmlRes = await fetch('/index.html', { cache: 'no-store' });
-    if (htmlRes && htmlRes.ok) {
-      await cache.put('/index.html', htmlRes.clone());
-      const htmlText = await htmlRes.text();
-      const assetMatches = htmlText.matchAll(/(?:src|href)=["'](\/assets\/[^"']+)["']/gi);
-      const bundleUrls = new Set();
-      for (const match of assetMatches) {
-        if (match[1]) bundleUrls.add(match[1]);
-      }
-      await Promise.all(
-        Array.from(bundleUrls).map((url) =>
-          cache.add(url).catch(() => Promise.resolve())
-        )
-      );
-    }
-  } catch {
-    // Ignore precache errors during offline install retries
-  }
-}
-
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then(precacheShellAndBundleAssets));
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(
+        STATIC_ASSETS.map((asset) =>
+          cache.add(asset).catch(() => Promise.resolve())
+        )
+      )
+    )
+  );
   self.skipWaiting();
 });
 
@@ -129,7 +110,7 @@ self.addEventListener('fetch', (event) => {
   // Only handle GET requests for caching
   if (request.method !== 'GET') return;
 
-  // Cache-first runtime caching for Google Fonts
+  // Cache-first runtime caching for Google Fonts so typography remains offline-ready
   if (
     reqUrl.origin === 'https://fonts.googleapis.com' ||
     reqUrl.origin === 'https://fonts.gstatic.com'
@@ -152,11 +133,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Skip PeerJS signaling, WebRTC, and other external origins
   if (reqUrl.origin !== self.location.origin) {
     return;
   }
 
-  // Navigation requests: Network-first with immediate cached /index.html offline fallback
+  // Navigation requests: Network-first with cached index.html offline fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -175,7 +157,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static app bundles & emblems: Cache-first / stale-while-revalidate
+  // Static assets: Stale-while-revalidate
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
       const fetchPromise = fetch(request)

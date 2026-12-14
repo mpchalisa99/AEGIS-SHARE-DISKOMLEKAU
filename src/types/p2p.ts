@@ -1,6 +1,4 @@
-export type OperationalMode = 'offline' | 'online';
-
-export type SessionRole = 'idle' | 'master' | 'client';
+export type OperationalMode = 'online' | 'offline';
 
 export type RuntimeEnvironment =
   | 'web'
@@ -9,16 +7,11 @@ export type RuntimeEnvironment =
   | 'capacitor-ios';
 
 export type ConnectionRouteType =
-  | 'capacitor-native'
-  | 'local-bus'
-  | 'hotspot-ws'
   | 'lan'
+  | 'wan'
+  | 'hotspot-ws'
+  | 'capacitor-native'
   | 'unknown';
-
-export type TransportChannelKind =
-  | 'capacitor-master'
-  | 'local-bus'
-  | 'local-ws';
 
 export type PeerLifecycleState =
   | 'initializing'
@@ -54,24 +47,6 @@ export interface HotspotStagedSummary {
   files: Array<{ name: string; size: number }>;
 }
 
-/**
- * Payload JSON 100% lokal (tanpa URL/link internet) sebagai kunci perkenalan sesi lokal.
- */
-export interface LocalSessionQRPayload {
-  protocol: 'AEGIS-LOCAL-SESSION-V1';
-  sessionId: string;
-  masterName: string;
-  localHint: string;
-  endpointId: string;
-  timestamp: number;
-  ssid?: string;
-  password?: string;
-  security?: WifiSecurityType;
-  port?: number;
-  stagedCount?: number;
-  stagedTotalSize?: number;
-}
-
 export interface HotspotQRPayload {
   protocol: 'AEGIS-HOTSPOT-P2P-V1';
   ssid: string;
@@ -100,10 +75,9 @@ export interface OfflinePollingState {
 
 export interface ConnectedPeerInfo {
   peerId: string;
-  name?: string;
   status: 'connecting' | 'connected';
   connectedAt: number;
-  transport: TransportChannelKind;
+  transport: 'webrtc' | 'local-ws' | 'capacitor-native';
   routeType: ConnectionRouteType;
   endpoint?: string;
 }
@@ -121,7 +95,7 @@ export interface FileTransferItem {
   id: string;
   batchFileId?: string;
   peerId?: string;
-  transport?: TransportChannelKind;
+  transport?: 'webrtc' | 'local-ws' | 'capacitor-native';
   name: string;
   size: number;
   mimeType: string;

@@ -2,28 +2,25 @@ import {
   BatchFileItem,
   HotspotProfile,
   HotspotQRPayload,
-  LocalSessionQRPayload,
   OfflinePollingState,
   RuntimeEnvironment,
   WifiSecurityType,
 } from '../types/p2p';
 import { sanitizeFileName } from '../utils/formatters';
-import {
-  getCapacitorPlatformName,
-  isCapacitorNativePlatform,
-} from './aegisWifiMasterPlugin';
 
 export const OFFLINE_CHUNK_SIZE = 128 * 1024; // 128 KB binary chunks
 export const OFFLINE_HIGH_WATER_MARK = 1024 * 1024; // 1 MB backpressure limit
 export const OFFLINE_LOW_WATER_MARK = 256 * 1024; // 256 KB resume threshold
 export const DEFAULT_POLL_INTERVAL_MS = 500;
-export const DEFAULT_POLL_MAX_ATTEMPTS = 36; // 36 * 500ms = 18 seconds
+export const DEFAULT_POLL_MAX_ATTEMPTS = 36; // 36 * 500ms = 18 detik (rentang 15–20 detik)
 
 const PROFILE_STORAGE_KEY = 'aegis_hotspot_profile_v2';
-const PROTOCOL_HOTSPOT_ID = 'AEGIS-HOTSPOT-P2P-V1' as const;
-const PROTOCOL_LOCAL_SESSION_ID = 'AEGIS-LOCAL-SESSION-V1' as const;
-const LOCAL_BUS_CHANNEL_NAME = 'aegis-local-session-bus-v1';
+const PROTOCOL_ID = 'AEGIS-HOTSPOT-P2P-V1' as const;
 
+/**
+ * Interface plugin native Android / iOS siap sambung saat aplikasi
+ * dibungkus menjadi APK menggunakan Capacitor (`window.Capacitor.Plugins.AegisHotspot`).
+ */
 export interface AegisNativeHotspotPlugin {
   getLocalIpAddress?: () => Promise<{ ip: string; ssid?: string }>;
   connectToWifi?: (options: {
@@ -37,6 +34,17 @@ export interface AegisNativeHotspotPlugin {
     roomToken: string;
   }) => Promise<{ started: boolean; ip: string; port: number }>;
   stopLocalServer?: () => Promise<void>;
+  probeEndpoint?: (options: {
+    ip: string;
+    port: number;
+    roomToken: string;
+    timeoutMs?: number;
+  }) => Promise<{ reachable: boolean }>;
+  getActiveHotspotInfo?: () => Promise<{
+    ssid?: string;
+    password?: string;
+    ip?: string;
+  }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -52,15 +60,16 @@ interface CapacitorWindow extends Window {
 
 export function getNativeHotspotPlugin(): AegisNativeHotspotPlugin | null {
   if (typeof window === 'undefined') return null;
-  if (!isCapacitorNativePlatform()) return null;
   const cap = (window as CapacitorWindow).Capacitor;
-  return cap?.Plugins?.AegisHotspot ?? null;
+  if (!cap?.isNativePlatform?.()) return null;
+  return cap.Plugins?.AegisHotspot ?? null;
 }
 
 export function detectRuntimeEnvironment(): RuntimeEnvironment {
   if (typeof window === 'undefined') return 'web';
-  if (isCapacitorNativePlatform()) {
-    const platform = getCapacitorPlatformName().toLowerCase();
+  const cap = (window as CapacitorWindow).Capacitor;
+  if (cap?.isNativePlatform?.()) {
+    const platform = cap.getPlatform?.()?.toLowerCase();
     return platform === 'ios' ? 'capacitor-ios' : 'capacitor-android';
   }
   const isStandalone =
@@ -76,9 +85,9 @@ export function getRuntimeLabel(env: RuntimeEnvironment): string {
     case 'capacitor-ios':
       return 'Native (Capacitor iOS)';
     case 'pwa':
-      return 'PWA Offline Ready';
+      return 'PWA Terinstal (Offline Ready)';
     default:
-      return 'Browser Lokal (Tanpa Internet)';
+      return 'Web Browser (PWA Ready)';
   }
 }
 
@@ -148,7 +157,7 @@ export function saveHotspotProfile(profile: HotspotProfile): void {
   try {
     localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota / privacy mode errors
   }
 }
 
@@ -164,7 +173,8 @@ function isPrivateLanIpv4(ip: string): boolean {
 }
 
 /**
- * Deteksi IP lokal murni tanpa STUN internet (Capacitor native atau host ICE candidate lokal).
+ * Mencoba mendeteksi IP lokal perangkat melalui plugin Capacitor native
+ * terlebih dahulu, lalu fallback ke probe ICE candidate host WebRTC (tanpa STUN).
  */
 export async function detectLocalIpAddress(): Promise<{
   ip: string;
@@ -180,7 +190,7 @@ export async function detectLocalIpAddress(): Promise<{
         return { ip: info.ip, detected: true, source: 'capacitor', ssid: info.ssid };
       }
     } catch {
-      // Fallback to zero-STUN probe
+      // Fallback to browser probe
     }
   }
 
@@ -200,7 +210,7 @@ export async function detectLocalIpAddress(): Promise<{
           resolve(val);
         };
 
-        const timer = setTimeout(() => finish(null), 1200);
+        const timer = setTimeout(() => finish(null), 1500);
 
         pc.onicecandidate = (ev) => {
           if (!ev.candidate?.candidate) return;
@@ -211,7 +221,7 @@ export async function detectLocalIpAddress(): Promise<{
           }
         };
 
-        pc.createDataChannel('aegis-local-probe');
+        pc.createDataChannel('aegis-ip-probe');
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer))
           .catch(() => {
@@ -224,64 +234,16 @@ export async function detectLocalIpAddress(): Promise<{
         return { ip: probed, detected: true, source: 'webrtc-host' };
       }
     } catch {
-      // mDNS privacy mask active
+      // Modern browsers may mask host IP with mDNS (.local)
     }
   }
 
+  // Fallback standard Android hotspot gateway IP (or current LAN host if served from LAN)
   if (typeof window !== 'undefined' && isPrivateLanIpv4(window.location.hostname)) {
     return { ip: window.location.hostname, detected: true, source: 'fallback' };
   }
 
   return { ip: '192.168.43.1', detected: false, source: 'fallback' };
-}
-
-/**
- * Menghasilkan payload QR JSON sesi lokal 100% tanpa link/URL internet.
- */
-export function buildLocalSessionQRPayload(options: {
-  sessionId: string;
-  masterName: string;
-  localHint?: string;
-  endpointId?: string;
-  profile?: HotspotProfile;
-  stagedFiles?: BatchFileItem[];
-}): LocalSessionQRPayload {
-  const {
-    sessionId,
-    masterName,
-    localHint,
-    endpointId,
-    profile,
-    stagedFiles = [],
-  } = options;
-
-  const cleanSession = sessionId.trim().toUpperCase() || generateRoomToken();
-  const resolvedHint =
-    localHint?.trim() ||
-    (profile ? `${profile.ip}:${profile.port}` : '192.168.43.1:8765');
-
-  return {
-    protocol: PROTOCOL_LOCAL_SESSION_ID,
-    sessionId: cleanSession,
-    masterName: masterName.trim() || `DISKOMLEKAU-${cleanSession}`,
-    localHint: resolvedHint,
-    endpointId: (endpointId || cleanSession).trim().toUpperCase(),
-    timestamp: Date.now(),
-    ...(profile
-      ? {
-          ssid: profile.ssid,
-          password: profile.password || undefined,
-          security: profile.security,
-          port: profile.port,
-        }
-      : {}),
-    ...(stagedFiles.length > 0
-      ? {
-          stagedCount: stagedFiles.length,
-          stagedTotalSize: stagedFiles.reduce((acc, f) => acc + f.size, 0),
-        }
-      : {}),
-  };
 }
 
 export function buildHotspotQRPayload(
@@ -296,7 +258,7 @@ export function buildHotspotQRPayload(
   }));
 
   return {
-    protocol: PROTOCOL_HOTSPOT_ID,
+    protocol: PROTOCOL_ID,
     ssid: profile.ssid.trim() || 'AEGIS-HOTSPOT',
     password: profile.password || '',
     security: profile.password ? (profile.security === 'nopass' ? 'WPA' : profile.security) : 'nopass',
@@ -331,76 +293,33 @@ export function buildWifiUri(
   return `WIFI:T:${effectiveSec};S:${escapeWifiField(ssid)};P:${escapeWifiField(password || '')};;`;
 }
 
-function normalizeLocalSessionObject(raw: unknown): LocalSessionQRPayload | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
+export function buildHotspotShareUrl(payload: HotspotQRPayload): string {
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.origin);
+  url.searchParams.set('mode', 'offline');
+  const json = JSON.stringify(payload);
+  const encoded = btoa(unescape(encodeURIComponent(json)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  url.searchParams.set('hotspot', encoded);
+  return url.toString();
+}
 
-  // 1. Primary format: AEGIS-LOCAL-SESSION-V1
-  if (obj.protocol === PROTOCOL_LOCAL_SESSION_ID) {
-    const sessionId =
-      typeof obj.sessionId === 'string' ? obj.sessionId.trim().toUpperCase() : '';
-    if (!sessionId) return null;
-
-    const endpointId =
-      typeof obj.endpointId === 'string' && obj.endpointId.trim()
-        ? obj.endpointId.trim().toUpperCase()
-        : sessionId;
-    const masterName =
-      typeof obj.masterName === 'string' && obj.masterName.trim()
-        ? obj.masterName.trim()
-        : `MASTER-${sessionId}`;
-    const localHint =
-      typeof obj.localHint === 'string' && obj.localHint.trim()
-        ? obj.localHint.trim()
-        : '192.168.43.1:8765';
-    const timestamp = Number(obj.timestamp) || Date.now();
-
-    return {
-      protocol: PROTOCOL_LOCAL_SESSION_ID,
-      sessionId,
-      masterName,
-      localHint,
-      endpointId,
-      timestamp,
-      ssid: typeof obj.ssid === 'string' ? obj.ssid : undefined,
-      password: typeof obj.password === 'string' ? obj.password : undefined,
-      security:
-        obj.security === 'WPA' || obj.security === 'WEP' || obj.security === 'nopass'
-          ? obj.security
-          : undefined,
-      port: Number.isInteger(Number(obj.port)) ? Number(obj.port) : undefined,
-      stagedCount: typeof obj.stagedCount === 'number' ? obj.stagedCount : undefined,
-      stagedTotalSize:
-        typeof obj.stagedTotalSize === 'number' ? obj.stagedTotalSize : undefined,
-    };
+function decodeBase64Url(input: string): string | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    return decodeURIComponent(escape(atob(normalized + pad)));
+  } catch {
+    return null;
   }
-
-  // 2. Compatible conversion from AEGIS-HOTSPOT-P2P-V1 JSON
-  const hotspot = normalizeHotspotObject(obj);
-  if (hotspot) {
-    return {
-      protocol: PROTOCOL_LOCAL_SESSION_ID,
-      sessionId: hotspot.localEndpoint.roomToken,
-      masterName: hotspot.ssid,
-      localHint: `${hotspot.localEndpoint.ip}:${hotspot.localEndpoint.port}`,
-      endpointId: hotspot.localEndpoint.roomToken,
-      timestamp: Date.now(),
-      ssid: hotspot.ssid,
-      password: hotspot.password || undefined,
-      security: hotspot.security,
-      port: hotspot.localEndpoint.port,
-      stagedCount: hotspot.stagedSummary.count,
-      stagedTotalSize: hotspot.stagedSummary.totalSize,
-    };
-  }
-
-  return null;
 }
 
 function normalizeHotspotObject(raw: unknown): HotspotQRPayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  if (obj.protocol !== PROTOCOL_HOTSPOT_ID) return null;
+  if (obj.protocol !== PROTOCOL_ID) return null;
 
   const ep = obj.localEndpoint as Record<string, unknown> | undefined;
   if (!ep || typeof ep !== 'object') return null;
@@ -431,7 +350,7 @@ function normalizeHotspotObject(raw: unknown): HotspotQRPayload | null {
     }));
 
   return {
-    protocol: PROTOCOL_HOTSPOT_ID,
+    protocol: PROTOCOL_ID,
     ssid,
     password,
     security,
@@ -450,100 +369,68 @@ function normalizeHotspotObject(raw: unknown): HotspotQRPayload | null {
   };
 }
 
-/**
- * Mengurai teks hasil scan QR Sesi Lokal (100% offline JSON atau kode sesi lokal).
- */
-export function parseLocalSessionQRString(rawText: string): LocalSessionQRPayload | null {
+export function parseHotspotQRString(rawText: string): HotspotQRPayload | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
 
+  // 1. Direct JSON payload
   try {
-    const parsed = normalizeLocalSessionObject(JSON.parse(trimmed));
+    const parsed = normalizeHotspotObject(JSON.parse(trimmed));
     if (parsed) return parsed;
   } catch {
-    // Check embedded JSON or raw session token below
+    // continue
   }
 
+  // 2. URL with ?hotspot=<base64url> or JSON param
+  try {
+    const url = new URL(trimmed);
+    const param = url.searchParams.get('hotspot');
+    if (param) {
+      const decoded = decodeBase64Url(param) || param;
+      const parsed = normalizeHotspotObject(JSON.parse(decoded));
+      if (parsed) return parsed;
+    }
+    if (url.searchParams.get('protocol') === PROTOCOL_ID) {
+      return normalizeHotspotObject({
+        protocol: PROTOCOL_ID,
+        ssid: url.searchParams.get('ssid') || 'AEGIS-HOTSPOT',
+        password: url.searchParams.get('password') || '',
+        security: url.searchParams.get('security') || 'WPA',
+        localEndpoint: {
+          ip: url.searchParams.get('ip') || '192.168.43.1',
+          port: Number(url.searchParams.get('port')) || 8765,
+          roomToken: url.searchParams.get('roomToken') || '',
+        },
+        autoSend: url.searchParams.get('autoSend') !== 'false',
+        stagedSummary: {
+          count: Number(url.searchParams.get('fileCount')) || 0,
+          totalSize: Number(url.searchParams.get('totalSize')) || 0,
+          files: [],
+        },
+      });
+    }
+  } catch {
+    // not a URL
+  }
+
+  // 3. Embedded JSON snippet
   try {
     const startIdx = trimmed.indexOf('{');
     const endIdx = trimmed.lastIndexOf('}');
     if (startIdx >= 0 && endIdx > startIdx) {
-      const parsed = normalizeLocalSessionObject(JSON.parse(trimmed.slice(startIdx, endIdx + 1)));
+      const parsed = normalizeHotspotObject(JSON.parse(trimmed.slice(startIdx, endIdx + 1)));
       if (parsed) return parsed;
     }
   } catch {
     // ignore
   }
 
-  const aegisMatch = trimmed.toUpperCase().match(/^AEGIS-[A-Z0-9]{4,8}$/);
-  if (aegisMatch) {
-    return buildLocalSessionQRPayload({
-      sessionId: aegisMatch[0],
-      masterName: `MASTER-${aegisMatch[0]}`,
-      localHint: '192.168.43.1:8765',
-      endpointId: aegisMatch[0],
-    });
-  }
-
   return null;
 }
 
-export function parseHotspotQRString(rawText: string): HotspotQRPayload | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-
-  try {
-    const raw = JSON.parse(trimmed);
-    const directHotspot = normalizeHotspotObject(raw);
-    if (directHotspot) return directHotspot;
-
-    const localSess = normalizeLocalSessionObject(raw);
-    if (localSess) return localSessionToHotspotPayload(localSess);
-  } catch {
-    // continue
-  }
-
-  try {
-    const startIdx = trimmed.indexOf('{');
-    const endIdx = trimmed.lastIndexOf('}');
-    if (startIdx >= 0 && endIdx > startIdx) {
-      const slice = JSON.parse(trimmed.slice(startIdx, endIdx + 1));
-      const directHotspot = normalizeHotspotObject(slice);
-      if (directHotspot) return directHotspot;
-      const localSess = normalizeLocalSessionObject(slice);
-      if (localSess) return localSessionToHotspotPayload(localSess);
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
-}
-
-export function localSessionToHotspotPayload(session: LocalSessionQRPayload): HotspotQRPayload {
-  const [hostIpRaw, hostPortRaw] = (session.localHint || '192.168.43.1:8765').split(':');
-  const parsedIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(hostIpRaw || '')
-    ? hostIpRaw
-    : '192.168.43.1';
-  const parsedPort = Number(hostPortRaw) || session.port || 8765;
-
-  return {
-    protocol: PROTOCOL_HOTSPOT_ID,
-    ssid: session.ssid || session.masterName || 'AEGIS-HOTSPOT',
-    password: session.password || '',
-    security: session.security || (session.password ? 'WPA' : 'nopass'),
-    localEndpoint: {
-      ip: parsedIp,
-      port: parsedPort,
-      roomToken: session.sessionId,
-    },
-    autoSend: true,
-    stagedSummary: {
-      count: session.stagedCount || 0,
-      totalSize: session.stagedTotalSize || 0,
-      files: [],
-    },
-  };
+export function parseHotspotFromEncodedParam(param: string): HotspotQRPayload | null {
+  const decoded = decodeBase64Url(param) || param;
+  return parseHotspotQRString(decoded);
 }
 
 export async function connectWifiBridge(payload: HotspotQRPayload): Promise<{
@@ -561,7 +448,7 @@ export async function connectWifiBridge(payload: HotspotQRPayload): Promise<{
       if (result.connected) {
         return {
           status: 'native-connected',
-          message: `Terhubung otomatis ke hotspot "${payload.ssid}" via APK Native.`,
+          message: `Terhubung otomatis ke hotspot "${payload.ssid}" via Capacitor Native.`,
         };
       }
       if (plugin.openWifiSettings) {
@@ -572,10 +459,11 @@ export async function connectWifiBridge(payload: HotspotQRPayload): Promise<{
         };
       }
     } catch {
-      // Fallback below
+      // Fallback to manual / intent below
     }
   }
 
+  // Copy password to clipboard to speed up manual OS Wi-Fi connection
   if (payload.password && typeof navigator !== 'undefined' && navigator.clipboard) {
     try {
       await navigator.clipboard.writeText(payload.password);
@@ -589,7 +477,7 @@ export async function connectWifiBridge(payload: HotspotQRPayload): Promise<{
       await plugin.openWifiSettings();
       return {
         status: 'settings-intent',
-        message: `Pengaturan Wi-Fi dibuka. Pilih SSID "${payload.ssid}"${payload.password ? ' (password disalin).' : '.'}`,
+        message: `Pengaturan Wi-Fi dibuka. Pilih SSID "${payload.ssid}"${payload.password ? ' (password sudah disalin).' : '.'}`,
       };
     } catch {
       // fallback
@@ -597,556 +485,22 @@ export async function connectWifiBridge(payload: HotspotQRPayload): Promise<{
   }
 
   if (isAndroidBrowser() && typeof document !== 'undefined') {
+    // Standard Android Wi-Fi settings intent (non-blocking hidden anchor click)
     const link = document.createElement('a');
     link.href = 'intent:#Intent;action=android.settings.WIFI_SETTINGS;end';
     link.rel = 'noopener noreferrer';
     link.click();
     return {
       status: 'settings-intent',
-      message: `Mengarahkan ke Pengaturan Wi-Fi Android. Sambungkan ke "${payload.ssid}"${payload.password ? ' (password disalin).' : '.'}`,
+      message: `Mengarahkan ke Pengaturan Wi-Fi Android. Sambungkan ke "${payload.ssid}"${payload.password ? ' (password disalin ke clipboard).' : '.'}`,
     };
   }
 
   return {
     status: 'manual-required',
-    message: `Buka Pengaturan Wi-Fi perangkat dan sambungkan ke "${payload.ssid}"${payload.password ? ' (password disalin ke clipboard).' : ' (tanpa password).'}`,
+    message: `Buka Pengaturan Wi-Fi perangkat dan sambungkan ke "${payload.ssid}"${payload.password ? ' (password sudah disalin ke clipboard).' : ' (tanpa password).'}`,
   };
 }
-
-// ============================================================================
-// BROWSER / PWA LOCAL FALLBACK BUS (1-TO-MANY TANPA INTERNET VIA BROADCASTCHANNEL)
-// ============================================================================
-
-type LocalBusSignalMessage =
-  | {
-      kind: 'master-announce';
-      sessionId: string;
-      masterId: string;
-      masterName: string;
-      localHint: string;
-      timestamp: number;
-    }
-  | {
-      kind: 'master-stop';
-      masterId: string;
-      sessionId: string;
-    }
-  | {
-      kind: 'client-discover';
-      clientId: string;
-      clientName: string;
-      targetSessionId?: string;
-    }
-  | {
-      kind: 'client-join';
-      clientId: string;
-      clientName: string;
-      targetSessionId?: string;
-    }
-  | {
-      kind: 'client-leave';
-      clientId: string;
-      sessionId: string;
-    }
-  | {
-      kind: 'master-welcome';
-      masterId: string;
-      masterName: string;
-      sessionId: string;
-      targetClientId: string;
-    }
-  | {
-      kind: 'file-start';
-      masterId: string;
-      targetClientId: string;
-      transferId: string;
-      name: string;
-      size: number;
-      mimeType: string;
-    }
-  | {
-      kind: 'file-chunk';
-      masterId: string;
-      targetClientId: string;
-      transferId: string;
-      chunk: ArrayBuffer;
-      offset: number;
-    }
-  | {
-      kind: 'file-end';
-      masterId: string;
-      targetClientId: string;
-      transferId: string;
-    }
-  | {
-      kind: 'file-cancel';
-      masterId: string;
-      targetClientId: string;
-      transferId: string;
-    }
-  | {
-      kind: 'text-message';
-      senderId: string;
-      targetId?: string;
-      id: string;
-      title?: string;
-      text: string;
-      url?: string;
-      timestamp: number;
-    };
-
-export interface LocalBusCallbacks {
-  onPeerConnected: (peer: { peerId: string; name: string; endpoint?: string }) => void;
-  onPeerDisconnected: (peerId: string, reason?: string) => void;
-  onIncomingFileStart: (meta: {
-    peerId: string;
-    transferId: string;
-    name: string;
-    size: number;
-    mimeType: string;
-  }) => void;
-  onIncomingFileProgress: (update: {
-    transferId: string;
-    receivedBytes: number;
-    progress: number;
-    speedBps: number;
-  }) => void;
-  onIncomingFileComplete: (result: {
-    transferId: string;
-    blobUrl: string;
-    file: File;
-    size: number;
-    speedBps: number;
-  }) => void;
-  onIncomingFileCancel: (transferId: string) => void;
-  onIncomingText: (msg: {
-    peerId: string;
-    id: string;
-    title?: string;
-    text: string;
-    url?: string;
-    timestamp: number;
-  }) => void;
-}
-
-interface IncomingBusBuffer {
-  transferId: string;
-  name: string;
-  size: number;
-  mimeType: string;
-  chunks: ArrayBuffer[];
-  receivedBytes: number;
-  startedAt: number;
-  lastSampleAt: number;
-  lastSampleBytes: number;
-  lastUiUpdate: number;
-  currentSpeedBps: number;
-}
-
-export class LocalBrowserSessionBus {
-  private bc: BroadcastChannel | null = null;
-  private role: 'idle' | 'master' | 'client' = 'idle';
-  private localId = '';
-  private localName = '';
-  private activeSessionId = '';
-  private localHint = 'local-bus';
-  private announceTimer: ReturnType<typeof setInterval> | null = null;
-  private incoming = new Map<string, IncomingBusBuffer>();
-  private knownPeers = new Set<string>();
-  private callbacks: LocalBusCallbacks;
-
-  constructor(callbacks: LocalBusCallbacks) {
-    this.callbacks = callbacks;
-    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
-      this.bc = new BroadcastChannel(LOCAL_BUS_CHANNEL_NAME);
-      this.bc.onmessage = (ev) => this.handleMessage(ev.data as LocalBusSignalMessage);
-    }
-  }
-
-  public destroy(): void {
-    this.stop();
-    if (this.bc) {
-      this.bc.close();
-      this.bc = null;
-    }
-  }
-
-  public stop(): void {
-    if (this.announceTimer) {
-      clearInterval(this.announceTimer);
-      this.announceTimer = null;
-    }
-    if (this.bc && this.role === 'master' && this.localId) {
-      this.post({
-        kind: 'master-stop',
-        masterId: this.localId,
-        sessionId: this.activeSessionId,
-      });
-    } else if (this.bc && this.role === 'client' && this.localId && this.activeSessionId) {
-      this.post({
-        kind: 'client-leave',
-        clientId: this.localId,
-        sessionId: this.activeSessionId,
-      });
-    }
-    for (const pid of this.knownPeers) {
-      this.callbacks.onPeerDisconnected(pid, 'Sesi lokal dihentikan');
-    }
-    this.knownPeers.clear();
-    this.incoming.clear();
-    this.role = 'idle';
-    this.activeSessionId = '';
-  }
-
-  public startMaster(options: {
-    sessionId: string;
-    masterName: string;
-    localHint: string;
-  }): void {
-    this.stop();
-    this.role = 'master';
-    this.localId = options.sessionId;
-    this.localName = options.masterName;
-    this.activeSessionId = options.sessionId;
-    this.localHint = options.localHint;
-
-    const sendAnnounce = () => {
-      if (this.role !== 'master') return;
-      this.post({
-        kind: 'master-announce',
-        sessionId: this.activeSessionId,
-        masterId: this.localId,
-        masterName: this.localName,
-        localHint: this.localHint,
-        timestamp: Date.now(),
-      });
-    };
-
-    sendAnnounce();
-    this.announceTimer = setInterval(sendAnnounce, 1200);
-  }
-
-  public joinMaster(options: {
-    clientId: string;
-    clientName: string;
-    targetSessionId?: string;
-  }): void {
-    this.stop();
-    this.role = 'client';
-    this.localId = options.clientId;
-    this.localName = options.clientName;
-    this.activeSessionId = options.targetSessionId || '';
-
-    const ping = () => {
-      if (this.role !== 'client') return;
-      this.post({
-        kind: 'client-join',
-        clientId: this.localId,
-        clientName: this.localName,
-        targetSessionId: options.targetSessionId,
-      });
-    };
-
-    ping();
-    this.post({
-      kind: 'client-discover',
-      clientId: this.localId,
-      clientName: this.localName,
-      targetSessionId: options.targetSessionId,
-    });
-  }
-
-  public async sendFileToClient(options: {
-    targetClientId: string;
-    file: File;
-    transferId: string;
-    isCancelled: () => boolean;
-    onProgress: (transferredBytes: number, progress: number, speedBps: number) => void;
-  }): Promise<{ speedBps: number }> {
-    const { targetClientId, file, transferId, isCancelled, onProgress } = options;
-    if (!this.bc) {
-      throw new Error('BroadcastChannel lokal tidak tersedia di browser ini');
-    }
-
-    const startedAt = Date.now();
-    let lastSampleAt = startedAt;
-    let lastSampleBytes = 0;
-    let lastUiUpdate = 0;
-    let currentSpeedBps = 0;
-
-    this.post({
-      kind: 'file-start',
-      masterId: this.localId,
-      targetClientId,
-      transferId,
-      name: file.name,
-      size: file.size,
-      mimeType: file.type || 'application/octet-stream',
-    });
-
-    let offset = 0;
-    while (offset < file.size) {
-      if (isCancelled()) {
-        this.post({
-          kind: 'file-cancel',
-          masterId: this.localId,
-          targetClientId,
-          transferId,
-        });
-        throw new Error('__CANCELLED__');
-      }
-
-      const end = Math.min(offset + OFFLINE_CHUNK_SIZE, file.size);
-      const chunk = await file.slice(offset, end).arrayBuffer();
-      this.post({
-        kind: 'file-chunk',
-        masterId: this.localId,
-        targetClientId,
-        transferId,
-        chunk,
-        offset,
-      });
-      offset = end;
-
-      const now = Date.now();
-      const sampleElapsed = now - lastSampleAt;
-      if (sampleElapsed >= 250) {
-        currentSpeedBps = ((offset - lastSampleBytes) / sampleElapsed) * 1000;
-        lastSampleAt = now;
-        lastSampleBytes = offset;
-      }
-      if (now - lastUiUpdate >= 60 || offset >= file.size) {
-        lastUiUpdate = now;
-        const pct =
-          file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
-        const totalElapsed = Math.max(1, now - startedAt);
-        const speed = currentSpeedBps || (offset / totalElapsed) * 1000;
-        onProgress(offset, pct, speed);
-      }
-
-      // Yield briefly to keep UI responsive during large local streams
-      await new Promise<void>((r) => setTimeout(r, 2));
-    }
-
-    this.post({
-      kind: 'file-end',
-      masterId: this.localId,
-      targetClientId,
-      transferId,
-    });
-
-    const durationSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
-    return { speedBps: file.size / durationSec };
-  }
-
-  public sendText(payload: {
-    id: string;
-    title?: string;
-    text: string;
-    url?: string;
-    timestamp: number;
-  }): boolean {
-    if (!this.bc || this.knownPeers.size === 0) return false;
-    this.post({
-      kind: 'text-message',
-      senderId: this.localId,
-      ...payload,
-    });
-    return true;
-  }
-
-  private post(msg: LocalBusSignalMessage): void {
-    try {
-      this.bc?.postMessage(msg);
-    } catch {
-      // Ignore closed channel
-    }
-  }
-
-  private handleMessage(msg: LocalBusSignalMessage): void {
-    if (!msg || typeof msg !== 'object') return;
-
-    if (this.role === 'master') {
-      if (msg.kind === 'client-discover' || msg.kind === 'client-join') {
-        if (
-          msg.targetSessionId &&
-          msg.targetSessionId !== this.activeSessionId
-        ) {
-          return;
-        }
-        if (msg.clientId === this.localId) return;
-
-        if (!this.knownPeers.has(msg.clientId)) {
-          this.knownPeers.add(msg.clientId);
-          this.callbacks.onPeerConnected({
-            peerId: msg.clientId,
-            name: msg.clientName,
-            endpoint: 'Browser Lokal LAN',
-          });
-        }
-
-        this.post({
-          kind: 'master-welcome',
-          masterId: this.localId,
-          masterName: this.localName,
-          sessionId: this.activeSessionId,
-          targetClientId: msg.clientId,
-        });
-      } else if (msg.kind === 'client-leave') {
-        if (this.knownPeers.delete(msg.clientId)) {
-          this.callbacks.onPeerDisconnected(msg.clientId, 'Penerima keluar dari sesi');
-        }
-      } else if (msg.kind === 'text-message' && msg.senderId !== this.localId) {
-        this.callbacks.onIncomingText({
-          peerId: msg.senderId,
-          id: msg.id,
-          title: msg.title,
-          text: msg.text,
-          url: msg.url,
-          timestamp: msg.timestamp,
-        });
-      }
-      return;
-    }
-
-    if (this.role === 'client') {
-      if (msg.kind === 'master-announce') {
-        if (this.activeSessionId && msg.sessionId !== this.activeSessionId) {
-          return;
-        }
-        if (!this.knownPeers.has(msg.masterId)) {
-          this.activeSessionId = msg.sessionId;
-          this.post({
-            kind: 'client-join',
-            clientId: this.localId,
-            clientName: this.localName,
-            targetSessionId: msg.sessionId,
-          });
-        }
-      } else if (
-        msg.kind === 'master-welcome' &&
-        msg.targetClientId === this.localId
-      ) {
-        this.activeSessionId = msg.sessionId;
-        if (!this.knownPeers.has(msg.masterId)) {
-          this.knownPeers.add(msg.masterId);
-          this.callbacks.onPeerConnected({
-            peerId: msg.masterId,
-            name: msg.masterName,
-            endpoint: 'Master Lokal',
-          });
-        }
-      } else if (msg.kind === 'master-stop') {
-        if (this.knownPeers.delete(msg.masterId)) {
-          this.callbacks.onPeerDisconnected(msg.masterId, 'Wi-Fi Master dihentikan');
-        }
-      } else if (
-        msg.kind === 'file-start' &&
-        msg.targetClientId === this.localId
-      ) {
-        const safeName = sanitizeFileName(msg.name);
-        const now = Date.now();
-        const localId = `bus-${msg.transferId}`;
-        this.incoming.set(msg.transferId, {
-          transferId: localId,
-          name: safeName,
-          size: msg.size,
-          mimeType: msg.mimeType || 'application/octet-stream',
-          chunks: [],
-          receivedBytes: 0,
-          startedAt: now,
-          lastSampleAt: now,
-          lastSampleBytes: 0,
-          lastUiUpdate: now,
-          currentSpeedBps: 0,
-        });
-        this.callbacks.onIncomingFileStart({
-          peerId: msg.masterId,
-          transferId: localId,
-          name: safeName,
-          size: msg.size,
-          mimeType: msg.mimeType || 'application/octet-stream',
-        });
-      } else if (
-        msg.kind === 'file-chunk' &&
-        msg.targetClientId === this.localId
-      ) {
-        const buf = this.incoming.get(msg.transferId);
-        if (!buf) return;
-        buf.chunks.push(msg.chunk);
-        buf.receivedBytes += msg.chunk.byteLength;
-
-        const now = Date.now();
-        const sampleElapsed = now - buf.lastSampleAt;
-        if (sampleElapsed >= 250) {
-          buf.currentSpeedBps =
-            ((buf.receivedBytes - buf.lastSampleBytes) / sampleElapsed) * 1000;
-          buf.lastSampleAt = now;
-          buf.lastSampleBytes = buf.receivedBytes;
-        }
-        if (now - buf.lastUiUpdate >= 60 || buf.receivedBytes >= buf.size) {
-          buf.lastUiUpdate = now;
-          const pct =
-            buf.size > 0
-              ? Math.min(100, Math.round((buf.receivedBytes / buf.size) * 100))
-              : 100;
-          const totalElapsed = Math.max(1, now - buf.startedAt);
-          const speedBps = buf.currentSpeedBps || (buf.receivedBytes / totalElapsed) * 1000;
-          this.callbacks.onIncomingFileProgress({
-            transferId: buf.transferId,
-            receivedBytes: buf.receivedBytes,
-            progress: pct,
-            speedBps,
-          });
-        }
-      } else if (
-        msg.kind === 'file-end' &&
-        msg.targetClientId === this.localId
-      ) {
-        const buf = this.incoming.get(msg.transferId);
-        if (!buf) return;
-        this.incoming.delete(msg.transferId);
-        const blob = new Blob(buf.chunks, { type: buf.mimeType });
-        const file = new File([blob], buf.name, {
-          type: blob.type,
-          lastModified: Date.now(),
-        });
-        const blobUrl = URL.createObjectURL(blob);
-        const durationSec = Math.max(0.05, (Date.now() - buf.startedAt) / 1000);
-        const finalSize = buf.size || blob.size;
-        this.callbacks.onIncomingFileComplete({
-          transferId: buf.transferId,
-          blobUrl,
-          file,
-          size: finalSize,
-          speedBps: finalSize / durationSec,
-        });
-      } else if (
-        msg.kind === 'file-cancel' &&
-        msg.targetClientId === this.localId
-      ) {
-        const buf = this.incoming.get(msg.transferId);
-        if (buf) {
-          this.incoming.delete(msg.transferId);
-          this.callbacks.onIncomingFileCancel(buf.transferId);
-        }
-      } else if (msg.kind === 'text-message' && msg.senderId !== this.localId) {
-        this.callbacks.onIncomingText({
-          peerId: msg.senderId,
-          id: msg.id,
-          title: msg.title,
-          text: msg.text,
-          url: msg.url,
-          timestamp: msg.timestamp,
-        });
-      }
-    }
-  }
-}
-
-// ============================================================================
-// KANAL WEBSOCKET LOKAL (LAN / HOTSPOT GATEWAY TANPA INTERNET)
-// ============================================================================
 
 export type LocalControlPacket =
   | {
@@ -1184,7 +538,7 @@ export interface LocalTransportCallbacks {
   onConnected: (info: {
     peerId: string;
     endpoint: string;
-    transport: 'local-ws' | 'capacitor-master';
+    transport: 'local-ws' | 'capacitor-native';
   }) => void;
   onDisconnected: (peerId: string, reason?: string) => void;
   onIncomingFileStart: (meta: {
@@ -1232,6 +586,11 @@ interface IncomingWsBuffer {
   currentSpeedBps: number;
 }
 
+/**
+ * Kanal transport lokal langsung (WebSocket LAN / Hotspot + bridge Capacitor Native)
+ * dengan Auto-Retry Polling (500 ms) untuk jeda DHCP dan pengiriman chunk biner 128 KB
+ * plus kontrol backpressure `bufferedAmount`.
+ */
 export class LocalOfflineTransferChannel {
   private ws: WebSocket | null = null;
   private activePeerId: string | null = null;
@@ -1304,7 +663,10 @@ export class LocalOfflineTransferChannel {
 
     const { ip, port, roomToken } = payload.localEndpoint;
     const endpointLabel = `${ip}:${port}`;
-    const wsUrl = `ws://${ip}:${port}/?token=${encodeURIComponent(roomToken)}&peer=${encodeURIComponent(localPeerId)}`;
+    const isHttpsPage =
+      typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const wsProtocol = isHttpsPage ? 'wss' : 'ws';
+    const wsUrl = `${wsProtocol}://${ip}:${port}/?token=${encodeURIComponent(roomToken)}&peer=${encodeURIComponent(localPeerId)}`;
 
     let attempt = 0;
 
@@ -1333,15 +695,16 @@ export class LocalOfflineTransferChannel {
 
       attempt += 1;
 
+      // Allow caller to short-circuit if WebRTC LAN channel already connected!
       if (onEachAttempt && onEachAttempt(attempt)) {
         this.cancelPolling();
-        emitPolling('connected', `Tersambung ke sesi lokal ${roomToken}.`);
+        emitPolling('connected', `Tersambung ke ${roomToken} via jalur lokal.`);
         return;
       }
 
       emitPolling(
         'polling',
-        `Menjangkau ${endpointLabel} (percobaan ${attempt}/${maxAttempts}) — menunggu jaringan lokal...`
+        `Menjangkau ${endpointLabel} (percobaan ${attempt}/${maxAttempts}) — menunggu IP DHCP hotspot...`
       );
 
       let probeSocket: WebSocket | null = null;
@@ -1367,13 +730,15 @@ export class LocalOfflineTransferChannel {
         if (attempt >= maxAttempts) {
           emitPolling(
             'timeout',
-            `Tidak dapat menjangkau host ${endpointLabel}. Pastikan terhubung ke hotspot "${payload.ssid}" atau gunakan Bus Lokal.`
+            `Tidak dapat menjangkau ${endpointLabel} setelah ${Math.round((maxAttempts * intervalMs) / 1000)} detik. Pastikan HP terhubung ke hotspot "${payload.ssid}".`
           );
           return;
         }
         this.pollTimer = setTimeout(probeOnce, intervalMs);
       };
 
+      // Mixed-content guard: browsers block insecure ws:// from https:// origin
+      // In that case, still tick polling so WebRTC LAN / Capacitor probe can succeed smoothly
       const attemptTimeout = setTimeout(scheduleNext, Math.max(420, intervalMs - 40));
 
       try {
@@ -1412,7 +777,7 @@ export class LocalOfflineTransferChannel {
           this.callbacks.onConnected({
             peerId: roomToken,
             endpoint: endpointLabel,
-            transport: isCapacitorNativePlatform() ? 'capacitor-master' : 'local-ws',
+            transport: getNativeHotspotPlugin() ? 'capacitor-native' : 'local-ws',
           });
         };
 
@@ -1699,7 +1064,7 @@ export async function startNativeLocalHost(options: {
   if (!plugin?.startLocalServer) {
     return {
       started: false,
-      reason: 'Fallback Browser/PWA aktif (tanpa internet).',
+      reason: 'Mode Web/PWA aktif. Server socket lokal otomatis aktif saat dibungkus ke APK Capacitor Android.',
     };
   }
   try {

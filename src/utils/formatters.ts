@@ -46,7 +46,7 @@ export function extractTargetPeerId(rawInput: string): string | null {
     return `AEGIS-${trimmed.toUpperCase()}`;
   }
 
-  // Allow arbitrary session IDs if manually entered
+  // Allow arbitrary PeerJS IDs if manually entered
   if (/^[A-Za-z0-9_-]{3,40}$/.test(trimmed)) {
     return trimmed;
   }
@@ -54,9 +54,12 @@ export function extractTargetPeerId(rawInput: string): string | null {
   return null;
 }
 
-export function buildDefaultDeviceName(sessionId: string): string {
-  const suffix = sessionId.replace(/^AEGIS-/i, '') || 'UNIT';
-  return `DISKOMLEKAU-${suffix}`;
+export function buildPairingUrl(peerId: string): string {
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.origin);
+  url.searchParams.set('targetId', peerId);
+  url.searchParams.set('autoConnect', 'true');
+  return url.toString();
 }
 
 export function formatBytes(bytes: number): string {
