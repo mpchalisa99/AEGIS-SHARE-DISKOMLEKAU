@@ -1,96 +1,160 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { DataConnection } from 'peerjs';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PluginListenerHandle } from '@capacitor/core';
 import {
   BatchFileItem,
   ConnectedPeerInfo,
   FileTransferItem,
+  HotspotProfile,
+  HotspotQRPayload,
+  LocalSessionQRPayload,
+  OfflinePollingState,
   PeerLifecycleState,
+  SessionRole,
   SharedMessageItem,
 } from '../types/p2p';
 import {
-  extractTargetPeerId,
+  buildDefaultDeviceName,
   generateAegisId,
   sanitizeFileName,
 } from '../utils/formatters';
+import {
+  AegisWifiMaster,
+  convertNativeFileSrc,
+  fileToNativeShareUri,
+  isCapacitorNativePlatform,
+} from '../services/aegisWifiMasterPlugin';
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_POLL_MAX_ATTEMPTS,
+  LocalBrowserSessionBus,
+  LocalOfflineTransferChannel,
+  buildLocalSessionQRPayload,
+  detectLocalIpAddress,
+  detectRuntimeEnvironment,
+  loadHotspotProfile,
+  localSessionToHotspotPayload,
+  saveHotspotProfile,
+} from '../services/localOfflineTransferService';
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB chunks
-const HIGH_WATER_MARK = 512 * 1024; // 512 KB backpressure limit
-const LOW_WATER_MARK = 128 * 1024; // 128 KB resume threshold
-
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
-];
-
-type ControlPacket =
-  | {
-      type: 'file-start';
-      transferId: string;
-      name: string;
-      size: number;
-      mimeType: string;
-    }
-  | {
-      type: 'file-end';
-      transferId: string;
-    }
-  | {
-      type: 'file-cancel';
-      transferId: string;
-    }
-  | {
-      type: 'text-message';
-      id: string;
-      title?: string;
-      text: string;
-      url?: string;
-      timestamp: number;
-    };
-
-interface IncomingTransferBuffer {
-  transferId: string;
-  name: string;
-  size: number;
-  mimeType: string;
-  chunks: ArrayBuffer[];
-  receivedBytes: number;
-  startedAt: number;
-  lastSampleAt: number;
-  lastSampleBytes: number;
-  lastUiUpdate: number;
-  currentSpeedBps: number;
-}
-
-interface PeerChannelRuntime {
+interface BusPeerRuntime {
   peerId: string;
-  conn: DataConnection;
-  status: 'connecting' | 'connected';
+  name: string;
+  endpoint?: string;
   connectedAt: number;
   isSending: boolean;
-  incoming: IncomingTransferBuffer | null;
   queuedBatchIds: Set<string>;
-  connectTimeout?: ReturnType<typeof setTimeout>;
 }
 
-export function usePeerTransfer(initialAutoTarget?: string | null) {
+interface WsPeerRuntime {
+  peerId: string;
+  endpoint: string;
+  transport: 'local-ws' | 'capacitor-master';
+  connectedAt: number;
+  isSending: boolean;
+  queuedBatchIds: Set<string>;
+}
+
+const INITIAL_POLLING_STATE: OfflinePollingState = {
+  active: false,
+  attempt: 0,
+  maxAttempts: DEFAULT_POLL_MAX_ATTEMPTS,
+  intervalMs: DEFAULT_POLL_INTERVAL_MS,
+  targetEndpoint: '',
+  targetSsid: '',
+  targetToken: '',
+  phase: 'idle',
+};
+
+function base64ToBlob(base64Data: string, mimeType: string): Blob {
+  const cleaned = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+  const binary = atob(cleaned);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+}
+
+export function usePeerTransfer() {
+  const runtimeEnv = useMemo(() => detectRuntimeEnvironment(), []);
+  const isCapacitorNative = useMemo(() => isCapacitorNativePlatform(), []);
+
   const [localPeerId, setLocalPeerId] = useState<string>(() => generateAegisId());
-  const [peerState, setPeerState] = useState<PeerLifecycleState>('initializing');
+  const [masterName, setMasterName] = useState<string>(() =>
+    buildDefaultDeviceName('UNIT')
+  );
+  const [hotspotProfile, setHotspotProfile] = useState<HotspotProfile>(() =>
+    loadHotspotProfile()
+  );
+  const [localHint, setLocalHint] = useState<string>(
+    () => `${hotspotProfile.ip}:${hotspotProfile.port}`
+  );
+
+  const [sessionRole, setSessionRole] = useState<SessionRole>('idle');
+  const [peerState, setPeerState] = useState<PeerLifecycleState>('ready');
   const [remotePeerId, setRemotePeerId] = useState<string | null>(null);
   const [connectedPeers, setConnectedPeers] = useState<ConnectedPeerInfo[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [batchFiles, setBatchFiles] = useState<BatchFileItem[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [messages, setMessages] = useState<SharedMessageItem[]>([]);
+  const [pollingState, setPollingState] = useState<OfflinePollingState>(
+    INITIAL_POLLING_STATE
+  );
+  const [isBusyAction, setIsBusyAction] = useState(false);
 
-  const peerRef = useRef<Peer | null>(null);
-  const channelsRef = useRef<Map<string, PeerChannelRuntime>>(new Map());
+  const busPeersRef = useRef<Map<string, BusPeerRuntime>>(new Map());
+  const nativePeersRef = useRef<Map<string, ConnectedPeerInfo>>(new Map());
+  const wsRuntimeRef = useRef<WsPeerRuntime | null>(null);
+  const busRef = useRef<LocalBrowserSessionBus | null>(null);
+  const wsChannelRef = useRef<LocalOfflineTransferChannel | null>(null);
+  const nativeListenersRef = useRef<PluginListenerHandle[]>([]);
+  const nativeBroadcastQueuedRef = useRef<Set<string>>(new Set());
+
   const cancelledIdsRef = useRef<Set<string>>(new Set());
   const batchFilesRef = useRef<BatchFileItem[]>([]);
   const transfersRef = useRef<FileTransferItem[]>([]);
-  const autoTargetHandledRef = useRef<boolean>(false);
+  const sessionRoleRef = useRef<SessionRole>('idle');
+  sessionRoleRef.current = sessionRole;
+
+  // Keep masterName default synced with localPeerId suffix
+  useEffect(() => {
+    setMasterName((prev) =>
+      prev.startsWith('DISKOMLEKAU-') ? buildDefaultDeviceName(localPeerId) : prev
+    );
+    setHotspotProfile((prev) => {
+      if (prev.roomToken === localPeerId) return prev;
+      const updated = { ...prev, roomToken: localPeerId };
+      saveHotspotProfile(updated);
+      return updated;
+    });
+  }, [localPeerId]);
+
+  // Detect private LAN IP quietly without any internet STUN calls
+  useEffect(() => {
+    let active = true;
+    detectLocalIpAddress().then((res) => {
+      if (!active) return;
+      if (res.detected && res.ip) {
+        setHotspotProfile((prev) => {
+          const next = {
+            ...prev,
+            ip: res.ip,
+            ssid: res.ssid || prev.ssid,
+          };
+          saveHotspotProfile(next);
+          return next;
+        });
+        setLocalHint(`${res.ip}:${hotspotProfile.port}`);
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const setBatchFilesSync = useCallback(
     (updater: (prev: BatchFileItem[]) => BatchFileItem[]) => {
@@ -112,129 +176,92 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
   const updateTransfer = useCallback(
     (id: string, updater: (item: FileTransferItem) => FileTransferItem) => {
-      setTransfersSync((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
+      setTransfersSync((prev) =>
+        prev.map((item) => (item.id === id ? updater(item) : item))
+      );
     },
     [setTransfersSync]
   );
 
   const syncPeersSnapshot = useCallback(() => {
-    const list: ConnectedPeerInfo[] = Array.from(channelsRef.current.values())
-      .map((ch) => ({
-        peerId: ch.peerId,
-        status: ch.status,
-        connectedAt: ch.connectedAt,
-      }))
-      .sort((a, b) => a.connectedAt - b.connectedAt);
+    const merged = new Map<string, ConnectedPeerInfo>();
 
+    for (const [pid, peer] of nativePeersRef.current) {
+      merged.set(pid, peer);
+    }
+
+    for (const [pid, busPeer] of busPeersRef.current) {
+      if (!merged.has(pid)) {
+        merged.set(pid, {
+          peerId: busPeer.peerId,
+          name: busPeer.name,
+          status: 'connected',
+          connectedAt: busPeer.connectedAt,
+          transport: 'local-bus',
+          routeType: 'local-bus',
+          endpoint: busPeer.endpoint,
+        });
+      }
+    }
+
+    const wsRt = wsRuntimeRef.current;
+    if (wsRt && !merged.has(wsRt.peerId)) {
+      merged.set(wsRt.peerId, {
+        peerId: wsRt.peerId,
+        status: 'connected',
+        connectedAt: wsRt.connectedAt,
+        transport: wsRt.transport,
+        routeType:
+          wsRt.transport === 'capacitor-master'
+            ? 'capacitor-native'
+            : 'hotspot-ws',
+        endpoint: wsRt.endpoint,
+      });
+    }
+
+    const list = Array.from(merged.values()).sort(
+      (a, b) => a.connectedAt - b.connectedAt
+    );
     setConnectedPeers(list);
 
-    const openPeers = list.filter((p) => p.status === 'connected');
-    const connectingPeers = list.filter((p) => p.status === 'connecting');
-
-    if (openPeers.length > 0) {
-      setRemotePeerId(openPeers[openPeers.length - 1].peerId);
+    const open = list.filter((p) => p.status === 'connected');
+    if (open.length > 0) {
+      setRemotePeerId(open[open.length - 1].peerId);
       setPeerState('connected');
-    } else if (connectingPeers.length > 0) {
-      setRemotePeerId(connectingPeers[connectingPeers.length - 1].peerId);
-      setPeerState('connecting');
     } else {
       setRemotePeerId(null);
-      const p = peerRef.current;
-      if (p && !p.destroyed) {
-        setPeerState(p.disconnected ? 'disconnected' : 'ready');
-      } else {
-        setPeerState('disconnected');
+      setPeerState('ready');
+    }
+  }, []);
+
+  const clearNativeListeners = useCallback(async () => {
+    const handles = nativeListenersRef.current.splice(0);
+    for (const h of handles) {
+      try {
+        await h.remove();
+      } catch {
+        // ignore cleanup error
       }
     }
   }, []);
 
-  const closePeerChannel = useCallback(
-    (peerId: string) => {
-      const runtime = channelsRef.current.get(peerId);
-      if (!runtime) return;
+  // =========================================================================
+  // 1-TO-MANY CHUNKED STREAMING FOR BROWSER / PWA LOCAL BUS
+  // =========================================================================
 
-      if (runtime.connectTimeout) {
-        clearTimeout(runtime.connectTimeout);
-      }
-      try {
-        runtime.conn.close();
-      } catch {
-        // Ignore close errors
-      }
-      channelsRef.current.delete(peerId);
-
-      // Mark any queued transfers for this disconnected peer as cancelled
-      setTransfersSync((prev) =>
-        prev.map((item) =>
-          item.peerId === peerId && item.direction === 'outgoing' && item.status === 'queued'
-            ? { ...item, status: 'cancelled' }
-            : item
-        )
-      );
-
-      syncPeersSnapshot();
-    },
-    [setTransfersSync, syncPeersSnapshot]
-  );
-
-  const cleanupAllConnections = useCallback(() => {
-    for (const [, runtime] of channelsRef.current) {
-      if (runtime.connectTimeout) {
-        clearTimeout(runtime.connectTimeout);
-      }
-      try {
-        runtime.conn.close();
-      } catch {
-        // Ignore close errors
-      }
-    }
-    channelsRef.current.clear();
-    syncPeersSnapshot();
-  }, [syncPeersSnapshot]);
-
-  const waitForBackpressure = useCallback((conn: DataConnection): Promise<void> => {
-    const dc = conn.dataChannel;
-    if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= HIGH_WATER_MARK) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        dc.removeEventListener('bufferedamountlow', onLow);
-        clearInterval(poll);
-        resolve();
-      };
-      const onLow = () => finish();
-      try {
-        dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
-        dc.addEventListener('bufferedamountlow', onLow);
-      } catch {
-        // Some browsers disallow setting bufferedAmountLowThreshold after open
-      }
-      const poll = setInterval(() => {
-        if (!conn.open || dc.readyState !== 'open' || dc.bufferedAmount <= LOW_WATER_MARK) {
-          finish();
-        }
-      }, 25);
-    });
-  }, []);
-
-  const processSendQueueForPeer = useCallback(
+  const processBusSendQueueForPeer = useCallback(
     async (targetPeerId: string) => {
-      const runtime = channelsRef.current.get(targetPeerId);
-      if (!runtime || !runtime.conn.open || runtime.isSending) return;
+      const runtime = busPeersRef.current.get(targetPeerId);
+      const bus = busRef.current;
+      if (!runtime || !bus || runtime.isSending) return;
 
-      const conn = runtime.conn;
-
-      // Pick oldest queued item for this peer (stored newest-first, so search from end)
       let nextQueued: FileTransferItem | undefined;
       for (let i = transfersRef.current.length - 1; i >= 0; i--) {
         const candidate = transfersRef.current[i];
         if (
           candidate.direction === 'outgoing' &&
           candidate.peerId === targetPeerId &&
+          candidate.transport === 'local-bus' &&
           candidate.status === 'queued' &&
           candidate.file
         ) {
@@ -246,13 +273,9 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       if (!nextQueued || !nextQueued.file) return;
 
       runtime.isSending = true;
-      const file = nextQueued.file;
       const transferId = nextQueued.id;
+      const file = nextQueued.file;
       const startedAt = Date.now();
-      let lastSampleAt = startedAt;
-      let lastSampleBytes = 0;
-      let lastUiUpdate = 0;
-      let currentSpeedBps = 0;
 
       updateTransfer(transferId, (item) => ({
         ...item,
@@ -264,106 +287,70 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       }));
 
       try {
-        const startPacket: ControlPacket = {
-          type: 'file-start',
+        const { speedBps } = await bus.sendFileToClient({
+          targetClientId: targetPeerId,
+          file,
           transferId,
-          name: file.name,
-          size: file.size,
-          mimeType: file.type || 'application/octet-stream',
-        };
-        conn.send(startPacket);
-
-        let offset = 0;
-        while (offset < file.size) {
-          const currentRuntime = channelsRef.current.get(targetPeerId);
-          if (!conn.open || !currentRuntime || currentRuntime.conn !== conn) {
-            throw new Error(`Koneksi ke ${targetPeerId} terputus saat mengirim file`);
-          }
-          if (cancelledIdsRef.current.has(transferId)) {
-            conn.send({ type: 'file-cancel', transferId } satisfies ControlPacket);
+          isCancelled: () => cancelledIdsRef.current.has(transferId),
+          onProgress: (transferredBytes, progress, liveSpeed) => {
             updateTransfer(transferId, (item) => ({
               ...item,
-              status: 'cancelled',
-              speedBps: 0,
+              transferredBytes,
+              progress,
+              speedBps: liveSpeed,
             }));
-            runtime.isSending = false;
-            setTimeout(() => processSendQueueForPeer(targetPeerId), 0);
-            return;
-          }
+          },
+        });
 
-          await waitForBackpressure(conn);
-
-          const end = Math.min(offset + CHUNK_SIZE, file.size);
-          const buffer = await file.slice(offset, end).arrayBuffer();
-          conn.send(buffer);
-          offset = end;
-
-          const now = Date.now();
-          const sampleElapsed = now - lastSampleAt;
-          if (sampleElapsed >= 350) {
-            currentSpeedBps = ((offset - lastSampleBytes) / sampleElapsed) * 1000;
-            lastSampleAt = now;
-            lastSampleBytes = offset;
-          }
-
-          if (now - lastUiUpdate >= 75 || offset >= file.size) {
-            lastUiUpdate = now;
-            const pct =
-              file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
-            const totalElapsed = Math.max(1, now - startedAt);
-            const avgSpeed = currentSpeedBps || (offset / totalElapsed) * 1000;
-            updateTransfer(transferId, (item) => ({
-              ...item,
-              transferredBytes: offset,
-              progress: pct,
-              speedBps: avgSpeed,
-            }));
-          }
-        }
-
-        conn.send({ type: 'file-end', transferId } satisfies ControlPacket);
-        const finishedAt = Date.now();
-        const durationSec = Math.max(0.05, (finishedAt - startedAt) / 1000);
         updateTransfer(transferId, (item) => ({
           ...item,
           status: 'completed',
           transferredBytes: file.size,
           progress: 100,
-          speedBps: file.size / durationSec,
-          completedAt: finishedAt,
+          speedBps,
+          completedAt: Date.now(),
         }));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal mengirim file';
-        updateTransfer(transferId, (item) => ({
-          ...item,
-          status: 'error',
-          speedBps: 0,
-          errorMessage: msg,
-        }));
+        if (err instanceof Error && err.message === '__CANCELLED__') {
+          updateTransfer(transferId, (item) => ({
+            ...item,
+            status: 'cancelled',
+            speedBps: 0,
+          }));
+        } else {
+          updateTransfer(transferId, (item) => ({
+            ...item,
+            status: 'error',
+            speedBps: 0,
+            errorMessage:
+              err instanceof Error ? err.message : 'Gagal mengirim via sesi lokal',
+          }));
+        }
       } finally {
-        const currentRuntime = channelsRef.current.get(targetPeerId);
-        if (currentRuntime && currentRuntime.conn === conn) {
-          currentRuntime.isSending = false;
-          setTimeout(() => processSendQueueForPeer(targetPeerId), 10);
+        const latest = busPeersRef.current.get(targetPeerId);
+        if (latest) {
+          latest.isSending = false;
+          setTimeout(() => processBusSendQueueForPeer(targetPeerId), 10);
         }
       }
     },
-    [updateTransfer, waitForBackpressure]
+    [updateTransfer]
   );
 
-  const enqueueBatchForPeer = useCallback(
+  const enqueueBatchForBusPeer = useCallback(
     (targetPeerId: string) => {
-      const runtime = channelsRef.current.get(targetPeerId);
-      if (!runtime || !runtime.conn.open) return;
+      const runtime = busPeersRef.current.get(targetPeerId);
+      if (!runtime) return;
 
       const itemsToAdd: FileTransferItem[] = [];
       for (const batchItem of batchFilesRef.current) {
         if (!runtime.queuedBatchIds.has(batchItem.id)) {
           runtime.queuedBatchIds.add(batchItem.id);
           itemsToAdd.push({
-            id: `${batchItem.id}-${targetPeerId}-${Math.random().toString(36).slice(2, 6)}`,
+            id: `${batchItem.id}-bus-${targetPeerId}-${Math.random().toString(36).slice(2, 6)}`,
             batchFileId: batchItem.id,
             peerId: targetPeerId,
+            transport: 'local-bus',
             name: batchItem.name,
             size: batchItem.size,
             mimeType: batchItem.mimeType,
@@ -379,227 +366,246 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
       if (itemsToAdd.length > 0) {
         setTransfersSync((prev) => [...itemsToAdd.reverse(), ...prev]);
-        processSendQueueForPeer(targetPeerId);
+        processBusSendQueueForPeer(targetPeerId);
       }
     },
-    [processSendQueueForPeer, setTransfersSync]
+    [processBusSendQueueForPeer, setTransfersSync]
   );
 
-  const handleIncomingDataForPeer = useCallback(
-    (senderPeerId: string, rawData: unknown) => {
-      const runtime = channelsRef.current.get(senderPeerId);
-      if (!runtime) return;
+  // =========================================================================
+  // CAPACITOR NATIVE BROADCAST (broadcastFileToClients)
+  // =========================================================================
 
-      // Binary chunk handling
-      if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
-        let buffer: ArrayBuffer;
-        if (rawData instanceof ArrayBuffer) {
-          buffer = rawData;
-        } else {
-          const copy = new Uint8Array(rawData.byteLength);
-          copy.set(new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength));
-          buffer = copy.buffer;
-        }
+  const broadcastBatchViaCapacitorMaster = useCallback(
+    async (items: BatchFileItem[]) => {
+      if (!isCapacitorNative || sessionRoleRef.current !== 'master') return;
+      if (nativePeersRef.current.size === 0 || items.length === 0) return;
 
-        const active = runtime.incoming;
-        if (!active) return;
+      for (const batchItem of items) {
+        if (nativeBroadcastQueuedRef.current.has(batchItem.id)) continue;
+        nativeBroadcastQueuedRef.current.add(batchItem.id);
 
-        active.chunks.push(buffer);
-        active.receivedBytes += buffer.byteLength;
+        const transferId = `cap-${batchItem.id}-${Math.random().toString(36).slice(2, 6)}`;
+        const startedAt = Date.now();
+        const clientCount = nativePeersRef.current.size;
 
-        const now = Date.now();
-        const sampleElapsed = now - active.lastSampleAt;
-        if (sampleElapsed >= 350) {
-          active.currentSpeedBps =
-            ((active.receivedBytes - active.lastSampleBytes) / sampleElapsed) * 1000;
-          active.lastSampleAt = now;
-          active.lastSampleBytes = active.receivedBytes;
-        }
+        const newItem: FileTransferItem = {
+          id: transferId,
+          batchFileId: batchItem.id,
+          peerId: `${clientCount} Client`,
+          transport: 'capacitor-master',
+          name: batchItem.name,
+          size: batchItem.size,
+          mimeType: batchItem.mimeType,
+          direction: 'outgoing',
+          status: 'transferring',
+          transferredBytes: 0,
+          progress: 5,
+          speedBps: 0,
+          startedAt,
+          file: batchItem.file,
+        };
+        setTransfersSync((prev) => [newItem, ...prev]);
 
-        if (now - active.lastUiUpdate >= 75 || active.receivedBytes >= active.size) {
-          active.lastUiUpdate = now;
-          const pct =
-            active.size > 0
-              ? Math.min(100, Math.round((active.receivedBytes / active.size) * 100))
-              : 100;
-          const totalElapsed = Math.max(1, now - active.startedAt);
-          const speed = active.currentSpeedBps || (active.receivedBytes / totalElapsed) * 1000;
-          updateTransfer(active.transferId, (item) => ({
-            ...item,
-            transferredBytes: active.receivedBytes,
-            progress: pct,
-            speedBps: speed,
-          }));
-        }
-        return;
-      }
-
-      // Control packet handling
-      if (typeof rawData === 'object' && rawData !== null && 'type' in rawData) {
-        const packet = rawData as ControlPacket;
-
-        if (packet.type === 'file-start') {
-          const safeName = sanitizeFileName(packet.name);
-          const now = Date.now();
-          const localItemId = `${packet.transferId}-${senderPeerId}`;
-
-          runtime.incoming = {
-            transferId: localItemId,
-            name: safeName,
-            size: packet.size,
-            mimeType: packet.mimeType || 'application/octet-stream',
-            chunks: [],
-            receivedBytes: 0,
-            startedAt: now,
-            lastSampleAt: now,
-            lastSampleBytes: 0,
-            lastUiUpdate: now,
-            currentSpeedBps: 0,
-          };
-
-          const newItem: FileTransferItem = {
-            id: localItemId,
-            peerId: senderPeerId,
-            name: safeName,
-            size: packet.size,
-            mimeType: packet.mimeType || 'application/octet-stream',
-            direction: 'incoming',
-            status: 'transferring',
-            transferredBytes: 0,
-            progress: 0,
-            speedBps: 0,
-            startedAt: now,
-          };
-          setTransfersSync((prev) => [newItem, ...prev]);
-          return;
-        }
-
-        if (packet.type === 'file-end') {
-          const active = runtime.incoming;
-          const expectedLocalId = `${packet.transferId}-${senderPeerId}`;
-          if (!active || active.transferId !== expectedLocalId) return;
-
-          const blob = new Blob(active.chunks, {
-            type: active.mimeType || 'application/octet-stream',
-          });
-          const assembledFile = new File([blob], active.name, {
-            type: blob.type,
-            lastModified: Date.now(),
-          });
-          const blobUrl = URL.createObjectURL(blob);
-          const finishedAt = Date.now();
-          const durationSec = Math.max(0.05, (finishedAt - active.startedAt) / 1000);
-
-          updateTransfer(active.transferId, (item) => ({
-            ...item,
-            status: 'completed',
-            transferredBytes: active.size || blob.size,
-            progress: 100,
-            speedBps: (active.size || blob.size) / durationSec,
-            completedAt: finishedAt,
-            blobUrl,
-            file: assembledFile,
-          }));
-
-          runtime.incoming = null;
-          return;
-        }
-
-        if (packet.type === 'file-cancel') {
-          const active = runtime.incoming;
-          const expectedLocalId = `${packet.transferId}-${senderPeerId}`;
-          if (active && active.transferId === expectedLocalId) {
-            updateTransfer(active.transferId, (item) => ({
-              ...item,
-              status: 'cancelled',
-              speedBps: 0,
-            }));
-            runtime.incoming = null;
-          }
-          return;
-        }
-
-        if (packet.type === 'text-message') {
-          setMessages((prev) => [
-            {
-              id: packet.id,
-              peerId: senderPeerId,
-              direction: 'incoming',
-              title: packet.title,
-              text: packet.text,
-              url: packet.url,
-              timestamp: packet.timestamp,
-            },
-            ...prev,
-          ]);
-        }
-      }
-    },
-    [setTransfersSync, updateTransfer]
-  );
-
-  const attachConnectionEvents = useCallback(
-    (conn: DataConnection, timeoutHandle?: ReturnType<typeof setTimeout>) => {
-      const targetPeerId = conn.peer;
-
-      // Close previous connection ONLY if it belongs to the exact same peerId
-      const existing = channelsRef.current.get(targetPeerId);
-      if (existing && existing.conn !== conn) {
-        if (existing.connectTimeout) clearTimeout(existing.connectTimeout);
         try {
-          existing.conn.close();
-        } catch {
-          // ignore
+          const fileUri = await fileToNativeShareUri(batchItem.file);
+          const result = await AegisWifiMaster.broadcastFileToClients({
+            fileUri,
+            fileName: batchItem.name,
+            mimeType: batchItem.mimeType,
+            size: batchItem.size,
+          });
+
+          if (result?.queued) {
+            const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+            updateTransfer(transferId, (item) => ({
+              ...item,
+              status: 'completed',
+              transferredBytes: batchItem.size,
+              progress: 100,
+              speedBps: batchItem.size / elapsedSec,
+              completedAt: Date.now(),
+            }));
+          } else {
+            updateTransfer(transferId, (item) => ({
+              ...item,
+              status: 'error',
+              speedBps: 0,
+              errorMessage: 'Plugin AegisWifiMaster menolak antrean broadcast',
+            }));
+          }
+        } catch (err) {
+          updateTransfer(transferId, (item) => ({
+            ...item,
+            status: 'error',
+            speedBps: 0,
+            errorMessage:
+              err instanceof Error
+                ? err.message
+                : 'Gagal broadcast file via AegisWifiMaster',
+          }));
         }
       }
+    },
+    [isCapacitorNative, setTransfersSync, updateTransfer]
+  );
 
-      const runtime: PeerChannelRuntime = {
-        peerId: targetPeerId,
-        conn,
-        status: conn.open ? 'connected' : 'connecting',
-        connectedAt: Date.now(),
-        isSending: false,
-        incoming: null,
-        queuedBatchIds: new Set(),
-        connectTimeout: timeoutHandle,
-      };
+  // =========================================================================
+  // LOCAL WEBSOCKET CHANNEL (LAN GATEWAY FALLBACK)
+  // =========================================================================
 
-      channelsRef.current.set(targetPeerId, runtime);
-      syncPeersSnapshot();
+  const processWsSendQueue = useCallback(async () => {
+    const rt = wsRuntimeRef.current;
+    const channel = wsChannelRef.current;
+    if (!rt || !channel || !channel.isOpen() || rt.isSending) return;
 
-      const onOpen = () => {
-        const current = channelsRef.current.get(targetPeerId);
-        if (!current || current.conn !== conn) return;
+    let nextQueued: FileTransferItem | undefined;
+    for (let i = transfersRef.current.length - 1; i >= 0; i--) {
+      const candidate = transfersRef.current[i];
+      if (
+        candidate.direction === 'outgoing' &&
+        candidate.peerId === rt.peerId &&
+        candidate.transport === 'local-ws' &&
+        candidate.status === 'queued' &&
+        candidate.file
+      ) {
+        nextQueued = candidate;
+        break;
+      }
+    }
 
-        if (current.connectTimeout) {
-          clearTimeout(current.connectTimeout);
-          current.connectTimeout = undefined;
-        }
-        current.status = 'connected';
-        current.connectedAt = Date.now();
-        setErrorMessage(null);
-        syncPeersSnapshot();
+    if (!nextQueued || !nextQueued.file) return;
 
-        // Automatically push all queued batch files to this newly connected phone
-        setTimeout(() => enqueueBatchForPeer(targetPeerId), 60);
-      };
+    rt.isSending = true;
+    const transferId = nextQueued.id;
+    const file = nextQueued.file;
+    const startedAt = Date.now();
 
-      if (conn.open) {
-        onOpen();
+    updateTransfer(transferId, (item) => ({
+      ...item,
+      status: 'transferring',
+      startedAt,
+      transferredBytes: 0,
+      progress: 0,
+      speedBps: 0,
+    }));
+
+    try {
+      const { speedBps } = await channel.sendFileChunked({
+        file,
+        transferId,
+        isCancelled: () => cancelledIdsRef.current.has(transferId),
+        onProgress: (transferredBytes, progress, liveSpeed) => {
+          updateTransfer(transferId, (item) => ({
+            ...item,
+            transferredBytes,
+            progress,
+            speedBps: liveSpeed,
+          }));
+        },
+      });
+
+      updateTransfer(transferId, (item) => ({
+        ...item,
+        status: 'completed',
+        transferredBytes: file.size,
+        progress: 100,
+        speedBps,
+        completedAt: Date.now(),
+      }));
+    } catch (err) {
+      if (err instanceof Error && err.message === '__CANCELLED__') {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'cancelled',
+          speedBps: 0,
+        }));
       } else {
-        conn.on('open', onOpen);
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'error',
+          speedBps: 0,
+          errorMessage:
+            err instanceof Error ? err.message : 'Gagal mengirim via Wi-Fi LAN',
+        }));
       }
+    } finally {
+      if (wsRuntimeRef.current === rt) {
+        rt.isSending = false;
+        setTimeout(() => processWsSendQueue(), 10);
+      }
+    }
+  }, [updateTransfer]);
 
-      conn.on('data', (data) => handleIncomingDataForPeer(targetPeerId, data));
+  const enqueueBatchForWsChannel = useCallback(() => {
+    const rt = wsRuntimeRef.current;
+    const channel = wsChannelRef.current;
+    if (!rt || !channel || !channel.isOpen()) return;
 
-      conn.on('close', () => {
-        const current = channelsRef.current.get(targetPeerId);
-        if (current && current.conn === conn) {
-          if (current.connectTimeout) clearTimeout(current.connectTimeout);
-          channelsRef.current.delete(targetPeerId);
+    const itemsToAdd: FileTransferItem[] = [];
+    for (const batchItem of batchFilesRef.current) {
+      if (!rt.queuedBatchIds.has(batchItem.id)) {
+        rt.queuedBatchIds.add(batchItem.id);
+        itemsToAdd.push({
+          id: `${batchItem.id}-ws-${rt.peerId}-${Math.random().toString(36).slice(2, 6)}`,
+          batchFileId: batchItem.id,
+          peerId: rt.peerId,
+          transport: 'local-ws',
+          name: batchItem.name,
+          size: batchItem.size,
+          mimeType: batchItem.mimeType,
+          direction: 'outgoing',
+          status: 'queued',
+          transferredBytes: 0,
+          progress: 0,
+          speedBps: 0,
+          file: batchItem.file,
+        });
+      }
+    }
+
+    if (itemsToAdd.length > 0) {
+      setTransfersSync((prev) => [...itemsToAdd.reverse(), ...prev]);
+      processWsSendQueue();
+    }
+  }, [processWsSendQueue, setTransfersSync]);
+
+  // Initialize LocalBrowserSessionBus and LocalOfflineTransferChannel once
+  useEffect(() => {
+    const bus = new LocalBrowserSessionBus({
+      onPeerConnected: ({ peerId, name, endpoint }) => {
+        busPeersRef.current.set(peerId, {
+          peerId,
+          name,
+          endpoint,
+          connectedAt: Date.now(),
+          isSending: false,
+          queuedBatchIds: new Set(),
+        });
+        setErrorMessage(null);
+        // Stop WS polling if local bus already connected
+        wsChannelRef.current?.cancelPolling();
+        setPollingState((prev) =>
+          prev.active
+            ? {
+                ...prev,
+                active: false,
+                phase: 'connected',
+                message: `Tersambung ke ${name || peerId} melalui sesi lokal.`,
+              }
+            : prev
+        );
+        syncPeersSnapshot();
+        if (sessionRoleRef.current === 'master') {
+          setTimeout(() => enqueueBatchForBusPeer(peerId), 40);
+        }
+      },
+      onPeerDisconnected: (peerId) => {
+        if (busPeersRef.current.delete(peerId)) {
           setTransfersSync((prev) =>
             prev.map((item) =>
-              item.peerId === targetPeerId &&
+              item.peerId === peerId &&
+              item.transport === 'local-bus' &&
               item.direction === 'outgoing' &&
               item.status === 'queued'
                 ? { ...item, status: 'cancelled' }
@@ -608,273 +614,668 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
           );
           syncPeersSnapshot();
         }
-      });
+      },
+      onIncomingFileStart: ({ peerId, transferId, name, size, mimeType }) => {
+        const newItem: FileTransferItem = {
+          id: transferId,
+          peerId,
+          transport: 'local-bus',
+          name,
+          size,
+          mimeType,
+          direction: 'incoming',
+          status: 'transferring',
+          transferredBytes: 0,
+          progress: 0,
+          speedBps: 0,
+          startedAt: Date.now(),
+        };
+        setTransfersSync((prev) => [newItem, ...prev]);
+      },
+      onIncomingFileProgress: ({
+        transferId,
+        receivedBytes,
+        progress,
+        speedBps,
+      }) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          transferredBytes: receivedBytes,
+          progress,
+          speedBps,
+        }));
+      },
+      onIncomingFileComplete: ({
+        transferId,
+        blobUrl,
+        file,
+        size,
+        speedBps,
+      }) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'completed',
+          transferredBytes: size,
+          progress: 100,
+          speedBps,
+          completedAt: Date.now(),
+          blobUrl,
+          file,
+        }));
+      },
+      onIncomingFileCancel: (transferId) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'cancelled',
+          speedBps: 0,
+        }));
+      },
+      onIncomingText: (msg) => {
+        setMessages((prev) => [
+          {
+            id: msg.id,
+            peerId: msg.peerId,
+            direction: 'incoming',
+            title: msg.title,
+            text: msg.text,
+            url: msg.url,
+            timestamp: msg.timestamp,
+          },
+          ...prev,
+        ]);
+      },
+    });
 
-      conn.on('error', (err) => {
-        setErrorMessage(
-          `Gangguan koneksi (${targetPeerId}): ${err?.message || 'DataChannel terputus'}`
-        );
-        const current = channelsRef.current.get(targetPeerId);
-        if (current && current.conn === conn) {
-          if (current.connectTimeout) clearTimeout(current.connectTimeout);
-          channelsRef.current.delete(targetPeerId);
+    const wsChannel = new LocalOfflineTransferChannel({
+      onPollingUpdate: (state) => setPollingState(state),
+      onConnected: ({ peerId, endpoint, transport }) => {
+        wsRuntimeRef.current = {
+          peerId,
+          endpoint,
+          transport,
+          connectedAt: Date.now(),
+          isSending: false,
+          queuedBatchIds: new Set(),
+        };
+        setErrorMessage(null);
+        syncPeersSnapshot();
+        setTimeout(() => enqueueBatchForWsChannel(), 50);
+      },
+      onDisconnected: (peerId) => {
+        if (wsRuntimeRef.current?.peerId === peerId) {
+          wsRuntimeRef.current = null;
+          setTransfersSync((prev) =>
+            prev.map((item) =>
+              item.peerId === peerId &&
+              item.transport === 'local-ws' &&
+              item.direction === 'outgoing' &&
+              item.status === 'queued'
+                ? { ...item, status: 'cancelled' }
+                : item
+            )
+          );
           syncPeersSnapshot();
         }
+      },
+      onIncomingFileStart: ({ peerId, transferId, name, size, mimeType }) => {
+        const newItem: FileTransferItem = {
+          id: transferId,
+          peerId,
+          transport: 'local-ws',
+          name,
+          size,
+          mimeType,
+          direction: 'incoming',
+          status: 'transferring',
+          transferredBytes: 0,
+          progress: 0,
+          speedBps: 0,
+          startedAt: Date.now(),
+        };
+        setTransfersSync((prev) => [newItem, ...prev]);
+      },
+      onIncomingFileProgress: ({
+        transferId,
+        receivedBytes,
+        progress,
+        speedBps,
+      }) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          transferredBytes: receivedBytes,
+          progress,
+          speedBps,
+        }));
+      },
+      onIncomingFileComplete: ({
+        transferId,
+        blobUrl,
+        file,
+        size,
+        speedBps,
+      }) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'completed',
+          transferredBytes: size,
+          progress: 100,
+          speedBps,
+          completedAt: Date.now(),
+          blobUrl,
+          file,
+        }));
+      },
+      onIncomingFileCancel: (transferId) => {
+        updateTransfer(transferId, (item) => ({
+          ...item,
+          status: 'cancelled',
+          speedBps: 0,
+        }));
+      },
+      onIncomingText: (msg) => {
+        setMessages((prev) => [
+          {
+            id: msg.id,
+            peerId: msg.peerId,
+            direction: 'incoming',
+            title: msg.title,
+            text: msg.text,
+            url: msg.url,
+            timestamp: msg.timestamp,
+          },
+          ...prev,
+        ]);
+      },
+    });
+
+    busRef.current = bus;
+    wsChannelRef.current = wsChannel;
+
+    return () => {
+      bus.destroy();
+      wsChannel.disconnect(true);
+      busRef.current = null;
+      wsChannelRef.current = null;
+      clearNativeListeners();
+    };
+  }, [
+    clearNativeListeners,
+    enqueueBatchForBusPeer,
+    enqueueBatchForWsChannel,
+    setTransfersSync,
+    syncPeersSnapshot,
+    updateTransfer,
+  ]);
+
+  // =========================================================================
+  // 1-KLIK WI-FI MASTER (KIRIM KE SEMUA)
+  // =========================================================================
+
+  const startWifiMaster = useCallback(async () => {
+    setErrorMessage(null);
+    setIsBusyAction(true);
+
+    try {
+      await clearNativeListeners();
+      nativePeersRef.current.clear();
+      nativeBroadcastQueuedRef.current.clear();
+      busPeersRef.current.clear();
+      wsRuntimeRef.current = null;
+      wsChannelRef.current?.disconnect(true);
+
+      setSessionRole('master');
+      sessionRoleRef.current = 'master';
+
+      // Always keep Browser/PWA Local Bus active as fallback/companion
+      busRef.current?.startMaster({
+        sessionId: localPeerId,
+        masterName,
+        localHint,
       });
-    },
-    [enqueueBatchForPeer, handleIncomingDataForPeer, setTransfersSync, syncPeersSnapshot]
-  );
 
-  const connectToPeer = useCallback(
-    (rawTarget: string) => {
-      const peer = peerRef.current;
-      if (!peer || peer.destroyed) {
-        setErrorMessage('Jaringan PeerJS belum siap');
-        return;
-      }
-      const targetId = extractTargetPeerId(rawTarget);
-      if (!targetId) {
-        setErrorMessage('Format ID tujuan tidak valid (contoh: AEGIS-7K9M)');
-        return;
-      }
-      if (targetId === localPeerId) {
-        setErrorMessage('Tidak dapat terhubung ke ID perangkat sendiri');
-        return;
-      }
+      if (isCapacitorNative) {
+        const connectedHandle = await AegisWifiMaster.addListener(
+          'peerConnected',
+          (ev) => {
+            const pid = ev.peerId || ev.endpointId || `CLIENT-${Date.now()}`;
+            nativePeersRef.current.set(pid, {
+              peerId: pid,
+              name: ev.name || pid,
+              status: 'connected',
+              connectedAt: Date.now(),
+              transport: 'capacitor-master',
+              routeType: 'capacitor-native',
+              endpoint: ev.endpointId,
+            });
+            syncPeersSnapshot();
+            setStatusNotice(
+              `Penerima ${ev.name || pid} terhubung (${nativePeersRef.current.size} perangkat).`
+            );
+            if (batchFilesRef.current.length > 0) {
+              broadcastBatchViaCapacitorMaster(batchFilesRef.current);
+            }
+          }
+        );
 
-      // If already connected to this exact peer, keep it alive and sync any new batch files
-      const existing = channelsRef.current.get(targetId);
-      if (existing && (existing.conn.open || existing.status === 'connecting')) {
-        setErrorMessage(null);
-        if (existing.conn.open) {
-          enqueueBatchForPeer(targetId);
-        }
-        return;
-      }
+        const disconnectedHandle = await AegisWifiMaster.addListener(
+          'peerDisconnected',
+          (ev) => {
+            if (nativePeersRef.current.delete(ev.peerId)) {
+              syncPeersSnapshot();
+              setStatusNotice(`Penerima ${ev.peerId} terputus.`);
+            }
+          }
+        );
 
-      setErrorMessage(null);
+        nativeListenersRef.current.push(connectedHandle, disconnectedHandle);
 
-      const startDataConnection = () => {
-        if (peer.destroyed) return;
-        const conn = peer.connect(targetId, {
-          reliable: true,
-          serialization: 'binary',
+        const res = await AegisWifiMaster.startMasterMode({
+          name: masterName,
+          sessionId: localPeerId,
         });
 
-        const timeoutHandle = setTimeout(() => {
-          const current = channelsRef.current.get(targetId);
-          if (current && current.conn === conn && !conn.open) {
-            closePeerChannel(targetId);
-            setErrorMessage(
-              `Waktu koneksi ke ${targetId} habis. Pastikan perangkat tujuan aktif & online.`
+        if (res?.sessionId) setLocalPeerId(res.sessionId);
+        if (res?.localHint || (res?.ip && res?.port)) {
+          const hint = res.localHint || `${res.ip}:${res.port}`;
+          setLocalHint(hint);
+        }
+        if (res?.ssid || res?.ip) {
+          setHotspotProfile((prev) => {
+            const next: HotspotProfile = {
+              ...prev,
+              ssid: res.ssid || prev.ssid,
+              ip: res.ip || prev.ip,
+              port: res.port || prev.port,
+              roomToken: res.sessionId || prev.roomToken,
+            };
+            saveHotspotProfile(next);
+            return next;
+          });
+        }
+
+        setStatusNotice(
+          `Wi-Fi Master "${masterName}" aktif via APK Native. Siap menerima banyak client.`
+        );
+      } else {
+        setStatusNotice(
+          `Wi-Fi Master "${masterName}" aktif (Mode Lokal/LAN Tanpa Internet). Siap menerima banyak penerima.`
+        );
+      }
+
+      syncPeersSnapshot();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengaktifkan mode Wi-Fi Master'
+      );
+      setSessionRole('idle');
+    } finally {
+      setIsBusyAction(false);
+    }
+  }, [
+    broadcastBatchViaCapacitorMaster,
+    clearNativeListeners,
+    isCapacitorNative,
+    localHint,
+    localPeerId,
+    masterName,
+    syncPeersSnapshot,
+  ]);
+
+  // =========================================================================
+  // 1-KLIK GABUNG & TERIMA (CLIENT)
+  // =========================================================================
+
+  const joinWifiMaster = useCallback(
+    async (targetSession?: LocalSessionQRPayload) => {
+      setErrorMessage(null);
+      setIsBusyAction(true);
+
+      try {
+        await clearNativeListeners();
+        nativePeersRef.current.clear();
+        busPeersRef.current.clear();
+        wsChannelRef.current?.disconnect(true);
+        wsRuntimeRef.current = null;
+
+        setSessionRole('client');
+        sessionRoleRef.current = 'client';
+
+        // Connect immediately on Browser/PWA Local Bus (0ms local discovery)
+        busRef.current?.joinMaster({
+          clientId: localPeerId,
+          clientName: masterName,
+          targetSessionId: targetSession?.sessionId,
+        });
+
+        if (isCapacitorNative) {
+          const progressHandle = await AegisWifiMaster.addListener(
+            'transferProgress',
+            (ev) => {
+              const transferId =
+                ev.transferId ||
+                `cap-rx-${ev.fileName}-${ev.peerId || 'master'}`;
+              const existing = transfersRef.current.find(
+                (t) => t.id === transferId
+              );
+              const total = ev.totalBytes || 0;
+              const transferred =
+                ev.transferredBytes ??
+                Math.round(((ev.progress || 0) / 100) * total);
+
+              if (!existing) {
+                const newItem: FileTransferItem = {
+                  id: transferId,
+                  peerId: ev.peerId || targetSession?.sessionId || 'MASTER',
+                  transport: 'capacitor-master',
+                  name: sanitizeFileName(ev.fileName || 'file_diterima'),
+                  size: total,
+                  mimeType: 'application/octet-stream',
+                  direction: 'incoming',
+                  status: 'transferring',
+                  transferredBytes: transferred,
+                  progress: Math.min(100, Math.round(ev.progress || 0)),
+                  speedBps: ev.speedBps || 0,
+                  startedAt: Date.now(),
+                };
+                setTransfersSync((prev) => [newItem, ...prev]);
+              } else {
+                updateTransfer(transferId, (item) => ({
+                  ...item,
+                  status: 'transferring',
+                  size: total || item.size,
+                  transferredBytes: transferred,
+                  progress: Math.min(100, Math.round(ev.progress || 0)),
+                  speedBps: ev.speedBps ?? item.speedBps,
+                }));
+              }
+            }
+          );
+
+          const receivedHandle = await AegisWifiMaster.addListener(
+            'fileReceived',
+            (ev) => {
+              const safeName = sanitizeFileName(ev.fileName || 'file_diterima');
+              const transferId =
+                ev.transferId || `cap-rx-${safeName}-${ev.peerId || 'master'}`;
+
+              let blobUrl: string | undefined;
+              let assembledFile: File | undefined;
+              let finalSize = ev.size || 0;
+
+              if (ev.base64Data) {
+                const blob = base64ToBlob(
+                  ev.base64Data,
+                  ev.mimeType || 'application/octet-stream'
+                );
+                finalSize = finalSize || blob.size;
+                assembledFile = new File([blob], safeName, {
+                  type: blob.type,
+                  lastModified: Date.now(),
+                });
+                blobUrl = URL.createObjectURL(blob);
+              } else if (ev.fileUri) {
+                blobUrl = convertNativeFileSrc(ev.fileUri);
+              }
+
+              const existing = transfersRef.current.find(
+                (t) => t.id === transferId
+              );
+              if (existing) {
+                updateTransfer(transferId, (item) => ({
+                  ...item,
+                  status: 'completed',
+                  size: finalSize || item.size,
+                  transferredBytes: finalSize || item.size,
+                  progress: 100,
+                  completedAt: Date.now(),
+                  blobUrl: blobUrl || item.blobUrl,
+                  file: assembledFile || item.file,
+                }));
+              } else {
+                const completedItem: FileTransferItem = {
+                  id: transferId,
+                  peerId: ev.peerId || targetSession?.sessionId || 'MASTER',
+                  transport: 'capacitor-master',
+                  name: safeName,
+                  size: finalSize,
+                  mimeType: ev.mimeType || 'application/octet-stream',
+                  direction: 'incoming',
+                  status: 'completed',
+                  transferredBytes: finalSize,
+                  progress: 100,
+                  speedBps: 0,
+                  startedAt: Date.now(),
+                  completedAt: Date.now(),
+                  blobUrl,
+                  file: assembledFile,
+                };
+                setTransfersSync((prev) => [completedItem, ...prev]);
+              }
+            }
+          );
+
+          nativeListenersRef.current.push(progressHandle, receivedHandle);
+
+          const res = await AegisWifiMaster.joinMasterMode({
+            name: masterName,
+            sessionId: targetSession?.sessionId,
+            masterName: targetSession?.masterName,
+            endpointId: targetSession?.endpointId,
+            localHint: targetSession?.localHint,
+          });
+
+          if (res?.connected) {
+            const masterKey =
+              res.masterId ||
+              targetSession?.sessionId ||
+              res.endpointId ||
+              'WIFI-MASTER';
+            nativePeersRef.current.set(masterKey, {
+              peerId: masterKey,
+              name: res.masterName || targetSession?.masterName || masterKey,
+              status: 'connected',
+              connectedAt: Date.now(),
+              transport: 'capacitor-master',
+              routeType: 'capacitor-native',
+              endpoint: res.endpointId || targetSession?.localHint,
+            });
+            setStatusNotice(
+              `Terhubung ke Master "${res.masterName || masterKey}" via APK Native. Siap menerima file.`
+            );
+          } else {
+            setStatusNotice(
+              'Mode Penerima aktif. Menunggu Wi-Fi Master ditemukan...'
             );
           }
-        }, 15000);
-
-        attachConnectionEvents(conn, timeoutHandle);
-      };
-
-      if (peer.disconnected) {
-        let settled = false;
-        const waitTimer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          syncPeersSnapshot();
-          setErrorMessage('Server signaling belum terhubung. Periksa koneksi jaringan.');
-        }, 6000);
-
-        peer.once('open', () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(waitTimer);
-          startDataConnection();
-        });
-
-        try {
-          peer.reconnect();
-        } catch {
-          clearTimeout(waitTimer);
-          syncPeersSnapshot();
-          setErrorMessage('Gagal menyambungkan kembali ke server signaling.');
+        } else {
+          // Non-APK Browser/PWA local/LAN fallback:
+          // If targetSession carries LAN IP:port (and current page permits ws:// or localHint),
+          // also start polling local WebSocket gateway in parallel with BroadcastChannel Bus
+          if (targetSession) {
+            const hotspotPayload = localSessionToHotspotPayload(targetSession);
+            wsChannelRef.current?.startPollingConnect({
+              payload: hotspotPayload,
+              localPeerId,
+              intervalMs: DEFAULT_POLL_INTERVAL_MS,
+              maxAttempts: DEFAULT_POLL_MAX_ATTEMPTS,
+              onEachAttempt: () => busPeersRef.current.size > 0,
+            });
+            setStatusNotice(
+              `Menyambung sesi lokal "${targetSession.masterName}" (${targetSession.sessionId})...`
+            );
+          } else {
+            setStatusNotice(
+              'Mode Penerima Lokal aktif (Browser/PWA). Mencari sesi Wi-Fi Master lokal...'
+            );
+          }
         }
-        return;
-      }
 
-      startDataConnection();
+        syncPeersSnapshot();
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Gagal bergabung ke sesi Wi-Fi Master'
+        );
+      } finally {
+        setIsBusyAction(false);
+      }
     },
     [
-      attachConnectionEvents,
-      closePeerChannel,
-      enqueueBatchForPeer,
+      clearNativeListeners,
+      isCapacitorNative,
       localPeerId,
+      masterName,
+      setTransfersSync,
       syncPeersSnapshot,
+      updateTransfer,
     ]
   );
 
-  // Initialize PeerJS lifecycle with StrictMode-safe mount delay & backoff reconnect
-  useEffect(() => {
-    let active = true;
-    let peer: Peer | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectAttempts = 0;
+  // =========================================================================
+  // STOP / DISCONNECT CONTROLS
+  // =========================================================================
 
-    setPeerState('initializing');
-    setErrorMessage(null);
+  const stopSession = useCallback(async () => {
+    const prevRole = sessionRoleRef.current;
+    setSessionRole('idle');
+    sessionRoleRef.current = 'idle';
 
-    const scheduleReconnect = () => {
-      if (!active || !peer || peer.destroyed) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (reconnectAttempts >= 5) return;
+    busRef.current?.stop();
+    wsChannelRef.current?.disconnect(true);
+    busPeersRef.current.clear();
+    nativePeersRef.current.clear();
+    nativeBroadcastQueuedRef.current.clear();
+    wsRuntimeRef.current = null;
+    setPollingState(INITIAL_POLLING_STATE);
+    await clearNativeListeners();
 
-      const delay = Math.min(15000, 1500 * Math.pow(2, reconnectAttempts));
-      reconnectAttempts += 1;
-
-      reconnectTimer = setTimeout(() => {
-        if (!active || !peer || peer.destroyed) return;
-        try {
-          if (peer.disconnected) {
-            peer.reconnect();
-          }
-        } catch {
-          // Ignore reconnect errors while offline
+    if (isCapacitorNative) {
+      try {
+        if (prevRole === 'master' && AegisWifiMaster.stopMasterMode) {
+          await AegisWifiMaster.stopMasterMode();
+        } else if (prevRole === 'client' && AegisWifiMaster.leaveMasterMode) {
+          await AegisWifiMaster.leaveMasterMode();
         }
-      }, delay);
-    };
-
-    const handleWindowOnline = () => {
-      reconnectAttempts = 0;
-      if (active && peer && !peer.destroyed && peer.disconnected) {
-        try {
-          peer.reconnect();
-        } catch {
-          // ignore
-        }
+      } catch {
+        // Ignore optional stop errors
       }
-    };
+    }
 
-    window.addEventListener('online', handleWindowOnline);
-
-    const initTimer = setTimeout(() => {
-      if (!active) return;
-
-      peer = new Peer(localPeerId, {
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
-      });
-      peerRef.current = peer;
-
-      peer.on('open', () => {
-        if (!active) return;
-        reconnectAttempts = 0;
-        syncPeersSnapshot();
-        setErrorMessage(null);
-
-        if (initialAutoTarget && !autoTargetHandledRef.current) {
-          const parsed = extractTargetPeerId(initialAutoTarget);
-          if (parsed && parsed !== localPeerId) {
-            autoTargetHandledRef.current = true;
-            setTimeout(() => connectToPeer(parsed), 250);
-          }
-        }
-      });
-
-      peer.on('connection', (conn) => {
-        if (!active) return;
-        attachConnectionEvents(conn);
-      });
-
-      peer.on('disconnected', () => {
-        if (!active) return;
-        if (channelsRef.current.size === 0) {
-          setPeerState('disconnected');
-        }
-        scheduleReconnect();
-      });
-
-      peer.on('error', (err) => {
-        if (!active) return;
-        const errType = (err as { type?: string }).type || '';
-        const msg = err?.message || '';
-
-        if (errType === 'unavailable-id') {
-          peer?.destroy();
-          setLocalPeerId(generateAegisId());
-          return;
-        }
-
-        if (errType === 'peer-unavailable') {
-          // Clean up any pending connecting channel that failed peer-unavailable
-          for (const [pid, rt] of channelsRef.current) {
-            if (rt.status === 'connecting') {
-              if (rt.connectTimeout) clearTimeout(rt.connectTimeout);
-              channelsRef.current.delete(pid);
-            }
-          }
-          syncPeersSnapshot();
-          setErrorMessage('Perangkat tujuan tidak ditemukan atau sedang offline.');
-          return;
-        }
-
-        const isTransientSignalingError =
-          errType === 'network' ||
-          errType === 'socket-error' ||
-          errType === 'socket-closed' ||
-          errType === 'server-error' ||
-          errType === 'disconnected' ||
-          msg.toLowerCase().includes('lost connection to server');
-
-        if (isTransientSignalingError) {
-          if (channelsRef.current.size === 0) {
-            setPeerState('disconnected');
-          }
-          scheduleReconnect();
-          if (reconnectAttempts >= 5) {
-            setErrorMessage(
-              'Koneksi ke server signaling terputus. Periksa internet atau muat ulang halaman.'
-            );
-          }
-          return;
-        }
-
-        setErrorMessage(msg || 'Gagal terhubung ke server signaling WebRTC');
-        if (channelsRef.current.size === 0) {
-          setPeerState('error');
-        }
-      });
-    }, 80);
-
-    return () => {
-      active = false;
-      clearTimeout(initTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      window.removeEventListener('online', handleWindowOnline);
-      cleanupAllConnections();
-      if (peer && !peer.destroyed) {
-        peer.destroy();
-      }
-      peerRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localPeerId]);
-
-  const regeneratePeerId = useCallback(() => {
-    cleanupAllConnections();
-    setLocalPeerId(generateAegisId());
-  }, [cleanupAllConnections]);
+    setStatusNotice(null);
+    syncPeersSnapshot();
+  }, [clearNativeListeners, isCapacitorNative, syncPeersSnapshot]);
 
   const disconnectPeer = useCallback(
     (targetPeerId?: string) => {
-      if (targetPeerId) {
-        closePeerChannel(targetPeerId);
-      } else {
-        cleanupAllConnections();
+      if (!targetPeerId) {
+        stopSession();
+        return;
       }
+
+      let changed = false;
+      if (nativePeersRef.current.delete(targetPeerId)) {
+        changed = true;
+      }
+      if (busPeersRef.current.delete(targetPeerId)) {
+        changed = true;
+      }
+      if (wsRuntimeRef.current?.peerId === targetPeerId) {
+        wsChannelRef.current?.disconnect(true);
+        wsRuntimeRef.current = null;
+        changed = true;
+      }
+
+      if (!changed) return;
+
+      setTransfersSync((prev) =>
+        prev.map((item) =>
+          item.peerId === targetPeerId &&
+          item.direction === 'outgoing' &&
+          item.status === 'queued'
+            ? { ...item, status: 'cancelled' }
+            : item
+        )
+      );
+      syncPeersSnapshot();
     },
-    [cleanupAllConnections, closePeerChannel]
+    [setTransfersSync, stopSession, syncPeersSnapshot]
   );
 
-  // Add files to the persistent broadcast batch AND queue them for all currently connected peers
+  const connectViaLocalSessionQR = useCallback(
+    (session: LocalSessionQRPayload) => {
+      return joinWifiMaster(session);
+    },
+    [joinWifiMaster]
+  );
+
+  const connectOfflineHotspot = useCallback(
+    (payload: HotspotQRPayload) => {
+      const channel = wsChannelRef.current;
+      if (!channel) return;
+      setErrorMessage(null);
+      setSessionRole('client');
+      sessionRoleRef.current = 'client';
+
+      busRef.current?.joinMaster({
+        clientId: localPeerId,
+        clientName: masterName,
+        targetSessionId: payload.localEndpoint.roomToken,
+      });
+
+      channel.startPollingConnect({
+        payload,
+        localPeerId,
+        intervalMs: DEFAULT_POLL_INTERVAL_MS,
+        maxAttempts: DEFAULT_POLL_MAX_ATTEMPTS,
+        onEachAttempt: () => busPeersRef.current.size > 0,
+      });
+    },
+    [localPeerId, masterName]
+  );
+
+  const cancelOfflinePolling = useCallback(() => {
+    wsChannelRef.current?.cancelPolling();
+    setPollingState((prev) =>
+      prev.active
+        ? {
+            ...prev,
+            active: false,
+            phase: 'cancelled',
+            message: 'Polling dihentikan.',
+          }
+        : prev
+    );
+  }, []);
+
+  const regeneratePeerId = useCallback(() => {
+    stopSession();
+    setLocalPeerId(generateAegisId());
+  }, [stopSession]);
+
+  const updateHotspotProfile = useCallback((next: HotspotProfile) => {
+    setHotspotProfile(next);
+    saveHotspotProfile(next);
+    setLocalHint(`${next.ip}:${next.port}`);
+  }, []);
+
+  // Build pure 100% offline Local Session QR Payload (no internet URLs)
+  const localSessionPayload = useMemo(
+    () =>
+      buildLocalSessionQRPayload({
+        sessionId: localPeerId,
+        masterName,
+        localHint,
+        endpointId: localPeerId,
+        profile: hotspotProfile,
+        stagedFiles: batchFiles,
+      }),
+    [batchFiles, hotspotProfile, localHint, localPeerId, masterName]
+  );
+
+  // Queue files and auto-broadcast to all connected clients (1-to-many)
   const queueFiles = useCallback(
     (files: File[]) => {
       if (!files.length) return;
@@ -890,23 +1291,43 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
       setBatchFilesSync((prev) => [...prev, ...newBatchItems]);
 
-      // Enqueue to all connected peers immediately
-      for (const [peerId, runtime] of channelsRef.current) {
-        if (runtime.conn.open) {
-          enqueueBatchForPeer(peerId);
-        }
+      // Push immediately to Browser/PWA Local Bus clients
+      for (const peerId of busPeersRef.current.keys()) {
+        enqueueBatchForBusPeer(peerId);
+      }
+
+      // Push immediately to Local WS channel if connected
+      if (wsRuntimeRef.current && wsChannelRef.current?.isOpen()) {
+        enqueueBatchForWsChannel();
+      }
+
+      // Push immediately to Capacitor AegisWifiMaster clients if Master active
+      if (
+        isCapacitorNative &&
+        sessionRoleRef.current === 'master' &&
+        nativePeersRef.current.size > 0
+      ) {
+        broadcastBatchViaCapacitorMaster(newBatchItems);
       }
     },
-    [enqueueBatchForPeer, setBatchFilesSync]
+    [
+      broadcastBatchViaCapacitorMaster,
+      enqueueBatchForBusPeer,
+      enqueueBatchForWsChannel,
+      isCapacitorNative,
+      setBatchFilesSync,
+    ]
   );
 
   const removeBatchFile = useCallback(
     (batchFileId: string) => {
       setBatchFilesSync((prev) => prev.filter((item) => item.id !== batchFileId));
-      // Cancel any queued (not yet started) transfers for this batch item
       setTransfersSync((prev) =>
         prev.map((t) => {
-          if (t.batchFileId === batchFileId && (t.status === 'queued' || t.status === 'transferring')) {
+          if (
+            t.batchFileId === batchFileId &&
+            (t.status === 'queued' || t.status === 'transferring')
+          ) {
             cancelledIdsRef.current.add(t.id);
             return t.status === 'queued' ? { ...t, status: 'cancelled' } : t;
           }
@@ -937,13 +1358,31 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
 
   const resendBatchToAll = useCallback(() => {
     if (batchFilesRef.current.length === 0) return;
-    for (const [peerId, runtime] of channelsRef.current) {
-      if (runtime.conn.open) {
-        runtime.queuedBatchIds.clear();
-        enqueueBatchForPeer(peerId);
-      }
+
+    for (const [peerId, rt] of busPeersRef.current) {
+      rt.queuedBatchIds.clear();
+      enqueueBatchForBusPeer(peerId);
     }
-  }, [enqueueBatchForPeer]);
+
+    if (wsRuntimeRef.current && wsChannelRef.current?.isOpen()) {
+      wsRuntimeRef.current.queuedBatchIds.clear();
+      enqueueBatchForWsChannel();
+    }
+
+    if (
+      isCapacitorNative &&
+      sessionRoleRef.current === 'master' &&
+      nativePeersRef.current.size > 0
+    ) {
+      nativeBroadcastQueuedRef.current.clear();
+      broadcastBatchViaCapacitorMaster(batchFilesRef.current);
+    }
+  }, [
+    broadcastBatchViaCapacitorMaster,
+    enqueueBatchForBusPeer,
+    enqueueBatchForWsChannel,
+    isCapacitorNative,
+  ]);
 
   const cancelTransfer = useCallback(
     (id: string) => {
@@ -960,43 +1399,44 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
       prev.forEach((item) => {
         if (
           item.blobUrl &&
-          (item.status === 'completed' || item.status === 'cancelled' || item.status === 'error')
+          item.blobUrl.startsWith('blob:') &&
+          (item.status === 'completed' ||
+            item.status === 'cancelled' ||
+            item.status === 'error')
         ) {
           URL.revokeObjectURL(item.blobUrl);
         }
       });
-      return prev.filter((item) => item.status === 'queued' || item.status === 'transferring');
+      return prev.filter(
+        (item) => item.status === 'queued' || item.status === 'transferring'
+      );
     });
   }, [setTransfersSync]);
 
   const sendTextMessage = useCallback(
     (payload: { title?: string; text: string; url?: string }) => {
-      const openChannels = Array.from(channelsRef.current.values()).filter(
-        (rt) => rt.conn.open
-      );
-      if (openChannels.length === 0) return false;
+      const totalRecipients =
+        busPeersRef.current.size +
+        (wsRuntimeRef.current && wsChannelRef.current?.isOpen() ? 1 : 0);
+      if (totalRecipients === 0) return false;
 
       const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const timestamp = Date.now();
 
-      for (const rt of openChannels) {
-        rt.conn.send({
-          type: 'text-message',
-          id: msgId,
-          title: payload.title,
-          text: payload.text,
-          url: payload.url,
-          timestamp,
-        } satisfies ControlPacket);
+      if (busPeersRef.current.size > 0) {
+        busRef.current?.sendText({ id: msgId, ...payload, timestamp });
       }
+      if (wsRuntimeRef.current && wsChannelRef.current?.isOpen()) {
+        wsChannelRef.current.sendText({ id: msgId, ...payload, timestamp });
+      }
+
+      const firstPeer = Array.from(busPeersRef.current.keys())[0] || wsRuntimeRef.current?.peerId;
 
       setMessages((prev) => [
         {
           id: msgId,
           peerId:
-            openChannels.length === 1
-              ? openChannels[0].peerId
-              : `${openChannels.length} Perangkat`,
+            totalRecipients === 1 ? firstPeer : `${totalRecipients} Perangkat`,
           direction: 'outgoing',
           title: payload.title,
           text: payload.text,
@@ -1011,25 +1451,43 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
     []
   );
 
-  // Revoke object URLs on unmount
   useEffect(() => {
     return () => {
       transfersRef.current.forEach((item) => {
-        if (item.blobUrl) URL.revokeObjectURL(item.blobUrl);
+        if (item.blobUrl && item.blobUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(item.blobUrl);
+        }
       });
     };
   }, []);
 
   return {
+    runtimeEnv,
+    isCapacitorNative,
     localPeerId,
+    masterName,
+    setMasterName,
+    localHint,
+    hotspotProfile,
+    updateHotspotProfile,
+    localSessionPayload,
+    sessionRole,
     peerState,
     remotePeerId,
     connectedPeers,
     batchFiles,
     errorMessage,
+    statusNotice,
     transfers,
     messages,
-    connectToPeer,
+    pollingState,
+    isBusyAction,
+    startWifiMaster,
+    joinWifiMaster,
+    stopSession,
+    connectViaLocalSessionQR,
+    connectOfflineHotspot,
+    cancelOfflinePolling,
     disconnectPeer,
     regeneratePeerId,
     queueFiles,
@@ -1040,5 +1498,6 @@ export function usePeerTransfer(initialAutoTarget?: string | null) {
     clearCompleted,
     sendTextMessage,
     clearError: () => setErrorMessage(null),
+    clearNotice: () => setStatusNotice(null),
   };
 }

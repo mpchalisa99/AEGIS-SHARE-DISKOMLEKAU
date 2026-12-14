@@ -1,5 +1,7 @@
-const CACHE_NAME = 'aegis-share-static-v1';
+const CACHE_NAME = 'aegis-share-static-v3';
+const FONT_CACHE_NAME = 'aegis-share-fonts-v1';
 const SHARE_CACHE_NAME = 'aegis-share-target-v1';
+
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -8,24 +10,51 @@ const STATIC_ASSETS = [
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/pwa-maskable-512x512.png',
-  '/apple-touch-icon.png'
+  '/apple-touch-icon.png',
+  '/assets/aistudio/swabhuwanapaksa_954409ac.jpg',
+  '/assets/aistudio/1794622160588_bf320b0e-picsay__1__166e4b0f.png',
+  '/assets/aistudio/1796147182749_388d591b.png',
 ];
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(STATIC_ASSETS).catch(() => Promise.resolve());
-    })
+async function precacheShellAndBundleAssets(cache) {
+  await Promise.all(
+    STATIC_ASSETS.map((asset) => cache.add(asset).catch(() => Promise.resolve()))
   );
+
+  // Also parse /index.html so hashed Vite JS & CSS bundles are cached upfront for offline boots
+  try {
+    const htmlRes = await fetch('/index.html', { cache: 'no-store' });
+    if (htmlRes && htmlRes.ok) {
+      await cache.put('/index.html', htmlRes.clone());
+      const htmlText = await htmlRes.text();
+      const assetMatches = htmlText.matchAll(/(?:src|href)=["'](\/assets\/[^"']+)["']/gi);
+      const bundleUrls = new Set();
+      for (const match of assetMatches) {
+        if (match[1]) bundleUrls.add(match[1]);
+      }
+      await Promise.all(
+        Array.from(bundleUrls).map((url) =>
+          cache.add(url).catch(() => Promise.resolve())
+        )
+      );
+    }
+  } catch {
+    // Ignore precache errors during offline install retries
+  }
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(caches.open(CACHE_NAME).then(precacheShellAndBundleAssets));
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
+  const allowedCaches = new Set([CACHE_NAME, FONT_CACHE_NAME, SHARE_CACHE_NAME]);
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME && key !== SHARE_CACHE_NAME)
+          .filter((key) => !allowedCaches.has(key))
           .map((key) => caches.delete(key))
       )
     )
@@ -82,7 +111,7 @@ async function handleShareTarget(request) {
     );
 
     return Response.redirect('/?share_target=1', 303);
-  } catch (err) {
+  } catch {
     return Response.redirect('/?share_error=1', 303);
   }
 }
@@ -100,12 +129,34 @@ self.addEventListener('fetch', (event) => {
   // Only handle GET requests for caching
   if (request.method !== 'GET') return;
 
-  // Skip PeerJS / external WebRTC / Google Fonts network-only or non-http requests
+  // Cache-first runtime caching for Google Fonts
+  if (
+    reqUrl.origin === 'https://fonts.googleapis.com' ||
+    reqUrl.origin === 'https://fonts.gstatic.com'
+  ) {
+    event.respondWith(
+      caches.open(FONT_CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        try {
+          const networkResponse = await fetch(request);
+          if (networkResponse && networkResponse.ok) {
+            cache.put(request, networkResponse.clone());
+          }
+          return networkResponse;
+        } catch {
+          return cached || Response.error();
+        }
+      })
+    );
+    return;
+  }
+
   if (reqUrl.origin !== self.location.origin) {
     return;
   }
 
-  // Navigation requests: Network-first with cached index.html offline fallback
+  // Navigation requests: Network-first with immediate cached /index.html offline fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -124,12 +175,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: Stale-while-revalidate
+  // Static app bundles & emblems: Cache-first / stale-while-revalidate
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
       const fetchPromise = fetch(request)
         .then((networkResponse) => {
-          if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+          if (
+            networkResponse &&
+            networkResponse.ok &&
+            networkResponse.type === 'basic'
+          ) {
             const copy = networkResponse.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }

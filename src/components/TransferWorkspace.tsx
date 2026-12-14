@@ -20,6 +20,7 @@ import {
   BatchFileItem,
   ConnectedPeerInfo,
   FileTransferItem,
+  SessionRole,
   SharedMessageItem,
 } from '../types/p2p';
 import {
@@ -30,6 +31,7 @@ import {
 } from '../utils/formatters';
 
 interface TransferWorkspaceProps {
+  sessionRole: SessionRole;
   connectedPeers: ConnectedPeerInfo[];
   batchFiles: BatchFileItem[];
   transfers: FileTransferItem[];
@@ -44,6 +46,7 @@ interface TransferWorkspaceProps {
 }
 
 export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
+  sessionRole,
   connectedPeers,
   batchFiles,
   transfers,
@@ -119,13 +122,15 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
         a.click();
         document.body.removeChild(a);
         setShareFeedback(
-          `File "${item.name}" diunduh. Buka dari folder Unduhan untuk meneruskan ke aplikasi lain.`
+          `File "${item.name}" disimpan. Buka dari Unduhan untuk dibagikan ke aplikasi lain.`
         );
         setTimeout(() => setShareFeedback(null), 3500);
       }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
-      setShareFeedback('Browser tidak mendukung berbagi file langsung. Gunakan tombol Simpan.');
+      setShareFeedback(
+        'Browser tidak mendukung berbagi file langsung. Gunakan tombol Simpan.'
+      );
       setTimeout(() => setShareFeedback(null), 3200);
     }
   };
@@ -141,7 +146,10 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
   };
 
   const hasClearable = transfers.some(
-    (t) => t.status === 'completed' || t.status === 'cancelled' || t.status === 'error'
+    (t) =>
+      t.status === 'completed' ||
+      t.status === 'cancelled' ||
+      t.status === 'error'
   );
 
   const activeTransfers = transfers.filter(
@@ -163,7 +171,7 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
         onDrop={handleDrop}
         className={`relative rounded-lg border-2 border-dashed transition-colors p-3 sm:p-3.5 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0 ${
           isDragging
-            ? 'border-amber-400 bg-amber-500/10'
+            ? 'border-emerald-400 bg-emerald-500/10'
             : 'border-slate-700/80 bg-[#070B14]/70 hover:border-amber-500/50'
         }`}
       >
@@ -179,19 +187,21 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
         />
 
         <div className="flex items-center gap-3 min-w-0 w-full sm:w-auto">
-          <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+          <div className="w-10 h-10 rounded-lg border bg-emerald-500/10 border-emerald-500/35 text-emerald-400 flex items-center justify-center shrink-0">
             <FileUp className="w-5 h-5" />
           </div>
           <div className="min-w-0">
             <p className="text-sm font-semibold text-slate-100 truncate">
               {isConnected
                 ? activePeers.length === 1
-                  ? `Siap Kirim ke ${activePeers[0].peerId}`
-                  : `Siap Kirim ke ${activePeers.length} Perangkat`
-                : 'Pilih Paket File untuk Banyak HP'}
+                  ? `Siap Broadcast ke ${activePeers[0].name || activePeers[0].peerId}`
+                  : `Broadcast Multi-Client ke ${activePeers.length} Perangkat`
+                : sessionRole === 'master'
+                ? 'Master Aktif · Siapkan File Broadcast'
+                : 'Pilih File untuk Siar Multi-Client'}
             </p>
             <p className="text-xs text-slate-400 truncate">
-              Setiap HP yang memindai QR bergantian akan otomatis menerima paket file ini
+              100% Tanpa Internet · File langsung dikirim ke semua penerima yang bergabung
             </p>
           </div>
         </div>
@@ -200,7 +210,7 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 sm:flex-none min-h-[44px] px-4 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
           >
             <FolderOpen className="w-4 h-4" />
             <span>Pilih File</span>
@@ -208,30 +218,30 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => setShowTextComposer((prev) => !prev)}
-            className={`min-h-[42px] px-3 py-2 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+            className={`min-h-[44px] px-3 py-2 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               showTextComposer
                 ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
                 : 'border-slate-700 bg-slate-800/70 hover:bg-slate-800 text-slate-200'
             }`}
-            title="Kirim Teks atau Tautan"
+            title="Kirim Pesan Lokal"
           >
             <MessageSquarePlus className="w-4 h-4" />
-            <span>Teks/Link</span>
+            <span>Teks</span>
           </button>
         </div>
       </div>
 
-      {/* Persistent Broadcast File Batch Strip */}
+      {/* Persistent Broadcast Batch Strip */}
       {batchFiles.length > 0 && (
         <div className="rounded-md bg-[#070B14]/90 border border-amber-500/35 p-2.5 flex flex-col gap-2 shrink-0">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex items-center gap-2 text-xs min-w-0">
               <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="font-semibold text-amber-300">
-                Paket Siar Multi-HP ({batchFiles.length} file)
+              <span className="font-semibold text-amber-300 truncate">
+                Paket Broadcast 1-to-Many ({batchFiles.length} file)
               </span>
-              <span className="hidden sm:inline text-[11px] text-slate-400">
-                · Otomatis terkirim ke setiap HP yang scan bergantian
+              <span className="hidden sm:inline text-[11px] text-slate-400 font-mono tabular-nums">
+                · {formatBytes(batchFiles.reduce((acc, f) => acc + f.size, 0))}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -239,17 +249,16 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={onResendBatchToAll}
-                  className="px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                  title="Kirim ulang seluruh paket ke semua HP yang sedang terhubung"
+                  className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-3 h-3" />
-                  <span>Kirim Ulang</span>
+                  <span>Kirim ke Semua</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={onClearBatch}
-                className="px-2 py-1 rounded bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 text-[11px] font-medium cursor-pointer"
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 text-[11px] font-medium cursor-pointer"
               >
                 Kosongkan
               </button>
@@ -263,15 +272,15 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
                 className="flex items-center gap-1.5 px-2 py-1 rounded bg-slate-900 border border-slate-700/80 text-[11px] shrink-0 max-w-[220px]"
               >
                 <span className="truncate text-slate-100 font-medium">{bf.name}</span>
-                <span className="text-slate-400 font-mono shrink-0">
+                <span className="text-slate-400 font-mono tabular-nums shrink-0">
                   ({formatBytes(bf.size)})
                 </span>
                 <button
                   type="button"
                   onClick={() => onRemoveBatchFile(bf.id)}
                   className="p-0.5 rounded hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer shrink-0"
-                  title={`Hapus ${bf.name} dari paket siar`}
-                  aria-label={`Hapus ${bf.name} dari paket siar`}
+                  title={`Hapus ${bf.name}`}
+                  aria-label={`Hapus ${bf.name}`}
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -281,7 +290,7 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Quick Text / Link Composer */}
+      {/* Quick Local Text Composer */}
       {showTextComposer && (
         <form
           onSubmit={handleSendText}
@@ -293,8 +302,8 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
             onChange={(e) => setTextInput(e.target.value)}
             placeholder={
               isConnected
-                ? 'Ketik pesan singkat atau tempel tautan URL untuk semua HP terhubung...'
-                : 'Hubungkan minimal 1 perangkat untuk mengirim pesan'
+                ? 'Ketik catatan atau instruksi lokal untuk semua penerima...'
+                : 'Hubungkan minimal 1 perangkat untuk mengirim pesan lokal'
             }
             disabled={!isConnected}
             className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded bg-slate-900 border border-slate-700 focus:border-amber-500 focus:outline-none text-xs text-slate-100 placeholder:text-slate-500 disabled:opacity-50"
@@ -316,7 +325,7 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Scrollable Transfer & Interop Feed */}
+      {/* Scrollable Transfer Feed */}
       <div className="flex-1 min-h-0 overflow-y-auto tactical-scroll pr-1 flex flex-col gap-3">
         {/* Active & Queued Transfers */}
         {activeTransfers.length > 0 && (
@@ -325,7 +334,9 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
               <span className="font-semibold text-amber-400">
                 Transfer Berjalan ({activeTransfers.length})
               </span>
-              <span className="font-mono text-[11px]">Chunk 64 KB · Backpressure Aktif</span>
+              <span className="font-mono text-[11px]">
+                Chunked Stream 128 KB
+              </span>
             </div>
 
             {activeTransfers.map((item) => {
@@ -346,7 +357,13 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
                           {item.name}
                         </p>
                         <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
-                          <span className={item.direction === 'outgoing' ? 'text-amber-300' : 'text-emerald-300'}>
+                          <span
+                            className={
+                              item.direction === 'outgoing'
+                                ? 'text-amber-300'
+                                : 'text-emerald-300'
+                            }
+                          >
                             {item.direction === 'outgoing' ? 'KIRIM' : 'TERIMA'}
                             {item.peerId ? ` · ${item.peerId}` : ''}
                           </span>
@@ -398,11 +415,11 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
           </div>
         )}
 
-        {/* Shared Text / URL Interop Messages */}
+        {/* Shared Text Messages */}
         {messages.length > 0 && (
           <div className="flex flex-col gap-2">
             <span className="text-xs font-semibold text-slate-300 px-0.5">
-              Pesan & Tautan Lintas Aplikasi ({messages.length})
+              Pesan Sesi Lokal ({messages.length})
             </span>
             {messages.map((msg) => (
               <div
@@ -420,23 +437,15 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
                       {msg.direction === 'outgoing' ? 'Terkirim' : 'Diterima'}
                       {msg.peerId ? ` · ${msg.peerId}` : ''}
                     </span>
-                    {msg.title && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate text-slate-300 font-medium">{msg.title}</span>
-                      </>
-                    )}
                   </div>
                   <p className="text-xs text-slate-100 mt-1 break-all">{msg.text}</p>
-                  {msg.url && msg.url !== msg.text && (
-                    <p className="text-[11px] text-sky-400 mt-0.5 break-all">{msg.url}</p>
-                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => handleCopyMessage(msg)}
                     className="min-h-[36px] px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1 cursor-pointer"
+                    aria-label="Salin pesan"
                   >
                     {copiedMsgId === msg.id ? (
                       <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -482,7 +491,8 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
 
             {completedTransfers.map((item) => {
               const cat = getFileCategoryTag(item.name, item.mimeType);
-              const isErrorOrCancel = item.status === 'error' || item.status === 'cancelled';
+              const isErrorOrCancel =
+                item.status === 'error' || item.status === 'cancelled';
 
               return (
                 <div
@@ -537,26 +547,28 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  {item.direction === 'incoming' && item.status === 'completed' && item.blobUrl && (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <a
-                        href={item.blobUrl}
-                        download={item.name}
-                        className="flex-1 sm:flex-none min-h-[38px] px-3 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Simpan</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => handleShareFileToApp(item)}
-                        className="flex-1 sm:flex-none min-h-[38px] px-3 py-1.5 rounded bg-amber-500/15 border border-amber-500/40 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-                      >
-                        <Share2 className="w-3.5 h-3.5" />
-                        <span>Bagikan / Buka</span>
-                      </button>
-                    </div>
-                  )}
+                  {item.direction === 'incoming' &&
+                    item.status === 'completed' &&
+                    item.blobUrl && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={item.blobUrl}
+                          download={item.name}
+                          className="flex-1 sm:flex-none min-h-[38px] px-3 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Simpan</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleShareFileToApp(item)}
+                          className="flex-1 sm:flex-none min-h-[38px] px-3 py-1.5 rounded bg-amber-500/15 border border-amber-500/40 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          <span>Bagikan / Buka</span>
+                        </button>
+                      </div>
+                    )}
                 </div>
               );
             })}
@@ -565,15 +577,15 @@ export const TransferWorkspace: React.FC<TransferWorkspaceProps> = ({
 
         {/* Empty State */}
         {transfers.length === 0 && batchFiles.length === 0 && messages.length === 0 && (
-          <div className="flex-1 min-h-[160px] rounded-md border border-slate-800/80 bg-[#070B14]/45 flex flex-col items-center justify-center text-center p-6 gap-2">
-            <div className="w-11 h-11 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-amber-400/80">
+          <div className="flex-1 min-h-[150px] rounded-md border border-slate-800/80 bg-[#070B14]/45 flex flex-col items-center justify-center text-center p-6 gap-2">
+            <div className="w-11 h-11 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-emerald-400">
               <Share2 className="w-5 h-5" />
             </div>
-            <p className="text-sm font-medium text-slate-200">
-              Siap Kirim ke Banyak HP Secara Bergantian
+            <p className="text-sm font-medium text-slate-100">
+              Transfer Lokal Multi-Client (100% Tanpa Internet)
             </p>
-            <p className="text-xs text-slate-400 max-w-md">
-              Pilih file terlebih dahulu, lalu biarkan banyak HP memindai QR Code Anda secara bergantian — atau gunakan mode Scan Beruntun untuk memindai banyak HP langsung.
+            <p className="text-xs text-slate-400 max-w-md leading-relaxed">
+              Pengirim klik <strong className="text-amber-300">1-KLIK WI-FI MASTER (KIRIM KE SEMUA)</strong> dan pilih file. Penerima klik <strong className="text-emerald-300">1-KLIK GABUNG &amp; TERIMA</strong> atau pindai QR Sesi Lokal untuk menerima otomatis.
             </p>
           </div>
         )}
