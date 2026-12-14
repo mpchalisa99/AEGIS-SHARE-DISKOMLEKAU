@@ -27,12 +27,12 @@ jobs:
 
       - name: Instal dependensi & build aplikasi web
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Siapkan Capacitor & sinkronisasi proyek Android
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           if [ ! -d "android" ]; then
             npx cap init "AEGIS-SHARE-DISKOMLEKAU" "com.diskomlekau.aegisshare" --web-dir=dist
             npx cap add android
